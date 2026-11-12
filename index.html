@@ -523,13 +523,13 @@ const isCardTarget = t => t !== 'bank' && t !== 'paypay';
 const afterAnchor = (x, A) => x.date > A.date || (x.date === A.date && (!A.at || (!!x.at && x.at > A.at)));
 
 /* ---------- PayPay ---------- */
-// 入れた残高＋そのあとのチャージ−そのあとPayPayで使った額
+// チャージした額は、その日にPayPayで使ったとみなす（予算の対象。予算外の印を付けたものは予算外の出費）。
+// 口座からはチャージした日に引く。PayPay残高は計算に使わず、最後に入れた額をそのまま出す
+const chargeItems = S => S.charges.map(c => ({ id: c.id, name: 'PayPayチャージ', date: c.date, amount: Number(c.amount), pay: 'paypay', inBudget: c.inBudget !== false, charge: true, at: c.at }));
+const spendItems = S => [...S.planned, ...chargeItems(S)];   // 予算・まとめで数える出費
 function paypayBalance(S, T) {
   const w = S.paypay && S.paypay.bal; if (!w) return null;
-  let charged = 0, spent = 0;
-  for (const c of S.charges) if (afterAnchor(c, w) && c.date <= T) charged += Number(c.amount);
-  for (const p of S.planned) if (payTarget(S, p) === 'paypay' && afterAnchor(p, w) && p.date <= T) spent += Number(p.amount);
-  return { bal: Number(w.amount) + charged - spent, base: w, charged, spent };
+  return { bal: Number(w.amount), base: w };
 }
 
 /* ---------- カードで使った額（期間） ---------- */
@@ -571,12 +571,12 @@ function compute(S, T) {
     const B = budgetFor(S, mk);
     let spentCard = 0;
     for (const c of S.cards) spentCard += cardSpentIn(S, c, tls[c.id], before, me);
-    let plannedIn = 0, plannedDone = 0, special = 0;
-    for (const p of S.planned) {
+    let plannedIn = 0, plannedDone = 0, special = 0, chargeIn = 0;
+    for (const p of spendItems(S)) {
       if (p.date < ms || p.date > me) continue;
       if (!p.inBudget) { special += Number(p.amount); continue; }
       if (absorbed(p)) continue;
-      plannedIn += Number(p.amount);
+      plannedIn += Number(p.amount); if (p.charge) chargeIn += Number(p.amount);
       if (p.date <= T) plannedDone += Number(p.amount);
     }
     // 記録のない日（その日に使うカードの入力でまだ測れていない日）に、残りの予算を均等に置く
@@ -596,7 +596,7 @@ function compute(S, T) {
     for (const s of S.subs) if (cardById[s.cardId]) for (const ch of subCharges(s, before, me)) subs += ch.amount;
     const variable = spentCard + plannedIn + est;
     const row = {
-      mk, B, spentCard, plannedIn, plannedDone, used: spentCard + plannedDone, upcoming: plannedIn - plannedDone,
+      mk, B, spentCard, plannedIn, chargeIn, plannedDone, used: spentCard + plannedDone, upcoming: plannedIn - plannedDone,
       remaining: R, W, est, rate, slots, income, incomeEst, fixed, subs, variable, special,
       net: income - fixed - subs - variable - special,
       status: mk < nowMk ? 'past' : mk === nowMk ? 'now' : 'future',
@@ -644,6 +644,24 @@ function compute(S, T) {
       for (const m of months) {
         if (!m.rate) continue;
         for (const [d, cid, share] of m.slots) if (cid === card.id && d > D && d <= end) get(cycleOf(card, d)).bud += m.rate * share;
+      }
+      // 最後の入力より後（入力日を含む）の締めでも、確定額か自分の推定を入れてあればその額を使う
+      for (const [c, bl] of Object.entries(bills[card.id] || {})) {
+        if (c < D || !bl || (bl.kind !== 'confirmed' && bl.kind !== 'estimate')) continue;
+        Object.assign(get(c), { base: Number(bl.amount) || 0, bud: 0, plan: 0, subs: 0, subsIn: 0, final: bl.kind === 'confirmed', kind: bl.kind });
+      }
+      // 最後の入力の時点で、もう引き落とされて枠が戻っている締め。
+      // 引落日が口座残高を入れた日より後なら、その残高にはまだ入っていないので口座から引く
+      if (snap) {
+        const sd = parse(start);
+        for (let k = -3; k <= 120; k++) {
+          const c = closingIn(card, sd.getFullYear(), sd.getMonth() + k);
+          if (c > D) break;
+          const p = paymentFor(card, c);
+          if (p <= start || p > D || cycles[c]) continue;
+          const b = bills[card.id][c]; const amt = b ? Number(b.amount) : 0;
+          if (amt > 0) { const g = get(c); g.base = amt; g.final = b.kind === 'confirmed'; g.kind = b.kind; g.paid = true; }
+        }
       }
       for (const [c, v] of Object.entries(cycles)) {
         const p = paymentFor(card, c);
@@ -723,7 +741,7 @@ function summarizePeriod(S, C, from, to, cut) {
     for (const x of [before, cut]) if (x > tl.first && x < tl.last && !snapDates.has(x)) r.interp = true;
     if (tl.last < cut && C.act(cut).some(a => a.id === c.id)) r.stale.push({ card: c, last: tl.last });
   }
-  for (const p of S.planned) {
+  for (const p of spendItems(S)) {
     if (p.date < from || p.date > cut) continue;
     const amt = Number(p.amount);
     if (!p.inBudget) { r.special += amt; continue; }
@@ -798,6 +816,7 @@ function migrate(st, T) {
   if (!st.paypay || typeof st.paypay !== 'object') st.paypay = { bal: null };
   if (st.paypay.bal && !isISO(st.paypay.bal.date)) st.paypay.bal = null;
   st.charges = st.charges.filter(c => c && isISO(c.date) && Number(c.amount) > 0);
+  for (const c of st.charges) if (c.inBudget !== false) delete c.inBudget;   // 予算内が既定。予算外だけ inBudget: false を持つ
   st.bankLog = st.bankLog.filter(b => b && isISO(b.date));
   if (!st.bankLog.length && st.bank && isISO(st.bank.date)) st.bankLog.push({ ...st.bank });
   if (!st.budget || typeof st.budget !== 'object') st.budget = { base: null, overrides: {} };
@@ -959,7 +978,6 @@ function renderHome(C) {
     if (info.st && info.st.neg) notes.push(`${esc(c.name)}：締め分の金額が利用総額を上回っている（カードタブで確認）`);
   }
   if (!S.cards.length) notes.push('カードが未登録');
-  if (C.paypay && C.paypay.bal < 0) notes.push('PayPay残高がマイナス（チャージの記録漏れ？カードタブで確認）');
 
   const evRow = e => {
     const sub = e.kind === 'card' ? breakText(e.info) : '';
@@ -1076,7 +1094,8 @@ function monthKv(m) {
     <span class="k">サブスク</span><span class="v">${yen(m.subs)}</span>
     <span class="k">変動費<span class="kd">${m.B != null ? `予算 ${yen(m.B)}` : '予算未設定'}</span></span><span class="v">${yen(m.variable)}</span>
     ${m.status !== 'future' ? `<span class="k sub2">うちカードで使った</span><span class="v sub2">${yen(m.spentCard)}</span>` : ''}
-    ${m.plannedIn ? `<span class="k sub2">うち出費（予定と記録）</span><span class="v sub2">${yen(m.plannedIn)}</span>` : ''}
+    ${m.plannedIn - m.chargeIn ? `<span class="k sub2">うち出費（予定と記録）</span><span class="v sub2">${yen(m.plannedIn - m.chargeIn)}</span>` : ''}
+    ${m.chargeIn ? `<span class="k sub2">うちPayPay（チャージ）</span><span class="v sub2">${yen(m.chargeIn)}</span>` : ''}
     ${m.est >= 1 ? `<span class="k sub2">うち残りの予算（見込み）</span><span class="v sub2">${yen(m.est)}</span>` : ''}
     <span class="k">予算外の出費</span><span class="v">${yen(m.special)}</span>
     <span class="k"><strong>収支</strong></span><span class="v mnet"><strong>${syen(m.net)}</strong></span>
@@ -1233,20 +1252,21 @@ function renderCards(C) {
 }
 
 function paypayItem(C) {
-  const pb = C.paypay;
-  const charges = S.charges.slice().sort((a, b) => a.date < b.date ? 1 : -1);
+  const pb = C.paypay; const T = C.T; const mk = ymOf(T);
+  const charges = S.charges.slice().sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : (a.at || '') < (b.at || '') ? 1 : -1);
+  const thisMonth = charges.filter(c => ymOf(c.date) === mk && c.date <= T);
+  const inB = thisMonth.filter(c => c.inBudget !== false).reduce((a, c) => a + Number(c.amount), 0);
+  const outB = thisMonth.filter(c => c.inBudget === false).reduce((a, c) => a + Number(c.amount), 0);
   return `<article class="item" data-paypay="1">
-    <header><h4>PayPay</h4><button class="btn small ghost" data-act="ppBal">残高を入力</button></header>
-    ${pb ? `<div class="kv">
-      <span class="k">残高（今日の見込み）</span><span class="v ${pb.bal < 0 ? 'neg' : ''}" id="ppNow">${yen(pb.bal)}</span>
-      <span class="k sub2">${fmtD(pb.base.date)}に入れた残高</span><span class="v sub2">${yen(pb.base.amount)}</span>
-      <span class="k sub2">そのあとのチャージ</span><span class="v sub2">+${yen(pb.charged)}</span>
-      <span class="k sub2">そのあとPayPayで使った</span><span class="v sub2">−${yen(pb.spent)}</span></div>
-      ${pb.bal < 0 ? '<p class="hint" style="color:var(--card)">残高がマイナスになっている。チャージの記録漏れか、残高の入れ直しが必要。</p>' : ''}`
-    : '<p class="hint">今のPayPay残高を入れると、チャージとPayPayで使った額から残高を出す。</p>'}
-    <p class="hint">PayPayで使った額は「出費を追加」で払い方をPayPayにして入れる（予算だけ減り、口座からは引かない）。チャージは口座から引く。</p>
+    <header><h4>PayPay</h4><button class="btn small ghost" data-act="ppBal">残高をメモ</button></header>
+    <div class="kv">
+      <span class="k">${fmtM(mk)}のチャージ（予算から引いた額）</span><span class="v" id="ppMonth">${yen(inB)}</span>
+      ${outB ? `<span class="k sub2">予算外にしたチャージ</span><span class="v sub2">${yen(outB)}</span>` : ''}
+      ${pb ? `<span class="k sub2">残高（${fmtD(pb.base.date)}にメモした額）</span><span class="v sub2" id="ppNow">${yen(pb.bal)}</span>` : ''}
+    </div>
+    <p class="hint">チャージした額を、その日にPayPayで使ったとみなして予算から引く。口座からもチャージした日に引く。旅行など予算外のものに使うチャージは「予算外」にする。</p>
     <div class="actions"><button class="btn primary block" data-act="charge">チャージを記録</button></div>
-    ${charges.length ? `<details><summary>チャージの履歴</summary><ul class="hist">${charges.slice(0, 30).map(c => `<li><span>${fmtD(c.date)}</span><span class="num">+${yen(c.amount)}</span><button class="btn small" data-act="editCharge" data-id="${c.id}">直す</button></li>`).join('')}</ul></details>` : ''}
+    ${charges.length ? `<details><summary>チャージの履歴</summary><ul class="hist">${charges.slice(0, 30).map(c => `<li><span>${fmtD(c.date)}${c.inBudget === false ? '<span class="tag">予算外</span>' : ''}</span><span class="num">${yen(c.amount)}</span><button class="btn small" data-act="editCharge" data-id="${c.id}">直す</button></li>`).join('')}</ul></details>` : ''}
   </article>`;
 }
 
@@ -1305,7 +1325,7 @@ function renderSettings() {
     ・カードの引落日が土日・祝日・年末年始（12月31日〜1月3日）なら次の平日として計算する。祝日は祝日法の規則から計算していて、春分・秋分の日は計算式による推定。<br>
     ・カードは「入力した時点の限度額−利用可能額」を未引落の利用総額とみなす。締め日をまたいだ入力では、上と同じ割り振りで締め分を推定する。確定額や自分の推定を入れた締めは、その額を優先する。<br>
     ・同じ日に入金と出金がある場合、先に出金を引いた残高で警告を判定する。<br>
-    ・PayPayで使った額は予算の「使った」に入れ、口座からは引かない。チャージは口座から引く。PayPay残高は「入れた残高＋そのあとのチャージ−そのあとPayPayで使った額」。<br>
+    ・PayPayは、チャージした額をその日に使ったとみなす。予算内のチャージは予算の「使った」に入れ、予算外にしたチャージは予算外の出費に入れる。口座からはチャージした日に引く。<br>
     ・まとめの週は月曜〜日曜。今週・今月は、前の週・月の同じ曜日・日付までと比べる。カードの利用は入力のあいだを割り振った推定を含む。過去の口座残高は、入れた残高と登録した入出金から計算した推定。</p>
     <div class="sheet-actions" style="margin-top:32px"><button class="btn danger" data-act="reset">すべてのデータを削除</button></div>`;
 }
@@ -1368,12 +1388,16 @@ function chargeSheet(ch) {
       <div class="f"><label for="cd">日付</label><input id="cd" type="date" value="${ch ? ch.date : today()}"></div>
       <div class="f"><label for="ca2">金額</label><input id="ca2" inputmode="numeric" value="${ch ? ch.amount : ''}" placeholder="例 5000"></div>
     </div>
-    <p class="hint">口座からPayPayに移す。今日の日付なら、すぐ口座残高の見込みから引いてPayPay残高に足す。予算は減らない（使ったときに減る）。</p>
+    <div class="f"><span class="flabel">予算</span>${seg('cb', [['1', '予算内'], ['0', '予算外（特別な出費）']], ch && ch.inBudget === false ? '0' : '1')}</div>
+    <p class="hint">チャージした額は、その日にPayPayで使ったとみなす。予算内ならその月の「使った」に入れる。口座からはチャージした日に引く。</p>
     <div class="sheet-actions">${ch ? '<button class="btn danger" id="del">削除</button>' : ''}<button class="btn primary" id="ok">保存</button></div>`, () => {
     $('#ok').onclick = () => {
       const a = num(val('ca2')), d = val('cd');
       if (!isISO(d) || isNaN(a) || a <= 0) return fail('日付と金額（1円以上）を入れる');
-      if (ch) Object.assign(ch, { date: d, amount: a }); else S.charges.push({ id: uid(), date: d, amount: a, at: new Date().toISOString() });
+      const inB = radio('cb') !== '0';
+      const tgt = ch || { id: uid(), at: new Date().toISOString() };
+      Object.assign(tgt, { date: d, amount: a }); if (inB) delete tgt.inBudget; else tgt.inBudget = false;
+      if (!ch) S.charges.push(tgt);
       commit();
     };
     if (ch) $('#del').onclick = () => { if (confirm(`${fmtD(ch.date)}のチャージを削除する`)) { S.charges = S.charges.filter(x => x !== ch); commit(); } };
@@ -1381,12 +1405,12 @@ function chargeSheet(ch) {
 }
 function ppBalSheet() {
   const pb = compute(S, today()).paypay;
-  openSheet('PayPay残高', `
+  openSheet('PayPay残高のメモ', `
     <div class="two">
       <div class="f"><label for="pbd">日付</label><input id="pbd" type="date" value="${today()}" max="${today()}"></div>
-      <div class="f"><label for="pba">残高</label><input id="pba" inputmode="numeric" placeholder="${pb ? `見込み ${Math.round(pb.bal)}` : '例 3000'}"></div>
+      <div class="f"><label for="pba">残高</label><input id="pba" inputmode="numeric" placeholder="${pb ? `前回 ${Math.round(pb.bal)}` : '例 3000'}"></div>
     </div>
-    <p class="hint">PayPayアプリに出ている残高を入れる。これより前に記録したチャージと使った額は、この残高に入っているとみなす。</p>
+    <p class="hint">PayPayアプリに出ている残高のメモ。計算には使わない（チャージした額は使ったとみなしているため）。</p>
     <div class="sheet-actions"><button class="btn primary" id="ok">保存</button></div>`, () => {
     $('#ok').onclick = () => {
       const a = num(val('pba')), d = val('pbd');
@@ -1427,7 +1451,7 @@ function budgetSheet() {
 
 function planSheet(plan) {
   const p = plan || { name: '', date: today(), amount: '', pay: (C0 => (C0[0] ? C0[0].id : 'bank'))(activeOn(S, today())), inBudget: true };
-  const payOpts = [['bank', '口座・現金'], ['paypay', 'PayPay'], ...S.cards.map(c => [c.id, c.name])];
+  const payOpts = [['bank', '口座・現金'], ...(plan && plan.pay === 'paypay' ? [['paypay', 'PayPay（前の版の記録）']] : []), ...S.cards.map(c => [c.id, c.name])];
   openSheet(plan ? '出費を編集' : '出費を追加', `
     <div class="f"><label for="pn">名前</label><input id="pn" value="${esc(p.name)}" placeholder="例 旅行の交通費"></div>
     <div class="two">
