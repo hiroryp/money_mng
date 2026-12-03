@@ -330,8 +330,51 @@ function restoredBetween(card, a, b) {
   return owedInclAt(card, a).filter(c => paymentFor(card, c) <= b.date && !owedB.has(c));
 }
 const latestSnap = card => (card.snaps && card.snaps.length) ? card.snaps[card.snaps.length - 1] : null;
+
+/* ---------- 分割払い ----------
+   100円あたりの分割払手数料（円）。回数ごとに、楽天（利用時に指定／あとから分割）・三菱UFJ（2026年11月以降の利用）・セゾンのうち一番高いもの。
+   手数料＝元金×(100円あたりの手数料÷100)（1円未満切り捨て）。毎回の支払額＝支払総額÷回数（1円未満切り捨て、端数は初回に足す）。
+   1回目は、買った日が入る締めのいつもの引落日（delay か月遅らせることもできる）。そこから毎月。
+   利用可能額から引かれるのは元金だけで、毎回の支払いで元金の分だけ戻る（手数料は枠を使わない）。 */
+const INSTALL_FEE = { 3: 2.95, 5: 4.55, 6: 5.46, 10: 9.10, 12: 10.92, 15: 13.65, 18: 16.38, 20: 18.20, 24: 21.84, 30: 24.60, 36: 29.60 };
+const INSTALL_COUNTS = Object.keys(INSTALL_FEE).map(Number).sort((a, b) => a - b);
+const _planCache = new Map();
+function installPlan(card, it) {
+  const key = [card.closeDay, card.payDay, card.payOffset, it.date, it.amount, it.count, it.delay].join('|');
+  if (_planCache.has(key)) return _planCache.get(key);
+  const n = Number(it.count), X = Math.round(Number(it.amount));
+  const fee = Math.floor(X * Math.round((INSTALL_FEE[n] || 0) * 100) / 10000);
+  const total = X + fee, per = Math.floor(total / n), pp = Math.floor(X / n);
+  const c0 = parse(cycleOf(card, it.date)); const delay = Number(it.delay) || 0;
+  const rows = [];
+  for (let k = 0; k < n; k++) {
+    const c = closingIn(card, c0.getFullYear(), c0.getMonth() + delay + k);
+    const amount = k === 0 ? total - per * (n - 1) : per, principal = k === 0 ? X - pp * (n - 1) : pp;
+    rows.push({ k: k + 1, c, pay: paymentFor(card, c), amount, principal, fee: amount - principal });
+  }
+  const plan = { X, n, fee, total, per, first: rows[0].amount, rows };
+  if (_planCache.size > 2000) _planCache.clear();
+  _planCache.set(key, plan);
+  return plan;
+}
+// その締めで引き落とされる分割の額（元金＋手数料）
+const instAt = (card, c) => { let v = 0; for (const it of card.installs || []) for (const r of installPlan(card, it).rows) if (r.c === c) v += r.amount; return v; };
+const instPrinAt = (card, c) => { let v = 0; for (const it of card.installs || []) for (const r of installPlan(card, it).rows) if (r.c === c) v += r.principal; return v; };
+// その入力の時点で、利用可能額から引かれている分割の元金の残り。
+// 買った日と同じ日の入力は、その買い物が入っているとみなす（「まだ入っていない」と答えたものを除く）
+function instOutstanding(card, sn) {
+  if (!card.installs || !card.installs.length) return 0;
+  const pend = pendingOf(card, sn); let v = 0;
+  for (const it of card.installs) {
+    if (it.date > sn.date || (it.date === sn.date && it.notIn === sn.date)) continue;
+    for (const r of installPlan(card, it).rows) if (!(r.pay <= sn.date && !pend.includes(r.c))) v += r.principal;
+  }
+  return v;
+}
 // 未引落の利用総額 = 入力した時点の限度額 − 利用可能額（限度額を後から変えても過去の記録は変わらない）
-const unpaidOf = (card, sn) => Number(sn.limit != null ? sn.limit : card.limit) - Number(sn.available);
+const unpaidRaw = (card, sn) => Number(sn.limit != null ? sn.limit : card.limit) - Number(sn.available);
+// 計算では、分割の元金の残りを除いた額を使う（分割は締めごとの支払額として別に足す）
+const unpaidOf = (card, sn) => unpaidRaw(card, sn) - instOutstanding(card, sn);
 function closingsBetween(card, a, b) { // [a, b] にある締め日（a が締め日当日の入力なら、その締めも含める）
   const out = []; let c = cycleOf(card, a);
   while (c <= b && out.length < 36) { out.push(c); c = cycleOf(card, addDays(c, 1)); }
@@ -362,7 +405,8 @@ const makeCtx = S => { const cache = {}; return { S, act: d => cache[d] || (cach
 
 // 締めごとの金額。自分で入れた額（確定・推定）を優先し、無ければ前後の入力から、上の配り方で締めごとに分けて推定
 function deriveBills(card, extraSnap, ctx) {
-  const bills = {}; for (const [c, v] of Object.entries(card.bills || {})) bills[c] = { ...v };
+  // 入れた確定額・推定は分割の分を含む明細の額。計算ではその締めの分割の額を除く
+  const bills = {}; for (const [c, v] of Object.entries(card.bills || {})) bills[c] = { ...v, amount: Number(v.amount) - instAt(card, c) };
   let snaps = (card.snaps || []).slice();
   if (extraSnap) { snaps = snaps.filter(x => x.date !== extraSnap.date); snaps.push(extraSnap); snaps.sort((x, y) => x.date < y.date ? -1 : 1); }
   const amt = c => bills[c] ? Number(bills[c].amount) : 0;
@@ -526,7 +570,8 @@ const afterAnchor = (x, A) => x.date > A.date || (x.date === A.date && (!A.at ||
 // チャージした額は、その日にPayPayで使ったとみなす（予算の対象。予算外の印を付けたものは予算外の出費）。
 // 口座からはチャージした日に引く。PayPay残高は計算に使わず、最後に入れた額をそのまま出す
 const chargeItems = S => S.charges.map(c => ({ id: c.id, name: 'PayPayチャージ', date: c.date, amount: Number(c.amount), pay: 'paypay', inBudget: c.inBudget !== false, charge: true, at: c.at }));
-const spendItems = S => [...S.planned, ...chargeItems(S)];   // 予算・まとめで数える出費
+const installItems = S => S.cards.flatMap(c => (c.installs || []).map(it => ({ id: it.id, name: it.name || '分割払い', date: it.date, amount: installPlan(c, it).total, pay: c.id, inBudget: !!it.inBudget, install: true })));
+const spendItems = S => [...S.planned, ...chargeItems(S), ...installItems(S)];   // 予算・まとめで数える出費
 function paypayBalance(S, T) {
   const w = S.paypay && S.paypay.bal; if (!w) return null;
   return { bal: Number(w.amount), base: w };
@@ -562,7 +607,7 @@ function compute(S, T) {
   const bills = {}, tls = {};
   const ctx = { S, act };
   for (const c of S.cards) { bills[c.id] = deriveBills(c, null, ctx); tls[c.id] = cardTimeline(S, c, bills[c.id], act); }
-  const absorbed = p => { const t = payTarget(S, p); if (!isCardTarget(t)) return false; const tl = tls[t]; return !!tl && tl.first < p.date && p.date <= tl.last; };
+  const absorbed = p => { if (p.install) return false; const t = payTarget(S, p); if (!isCardTarget(t)) return false; const tl = tls[t]; return !!tl && tl.first < p.date && p.date <= tl.last; };
 
   /* 月ごと */
   const months = []; const byMk = {};
@@ -571,12 +616,12 @@ function compute(S, T) {
     const B = budgetFor(S, mk);
     let spentCard = 0;
     for (const c of S.cards) spentCard += cardSpentIn(S, c, tls[c.id], before, me);
-    let plannedIn = 0, plannedDone = 0, special = 0, chargeIn = 0;
+    let plannedIn = 0, plannedDone = 0, special = 0, chargeIn = 0, instIn = 0;
     for (const p of spendItems(S)) {
       if (p.date < ms || p.date > me) continue;
       if (!p.inBudget) { special += Number(p.amount); continue; }
       if (absorbed(p)) continue;
-      plannedIn += Number(p.amount); if (p.charge) chargeIn += Number(p.amount);
+      plannedIn += Number(p.amount); if (p.charge) chargeIn += Number(p.amount); if (p.install) instIn += Number(p.amount);
       if (p.date <= T) plannedDone += Number(p.amount);
     }
     // 記録のない日（その日に使うカードの入力でまだ測れていない日）に、残りの予算を均等に置く
@@ -586,7 +631,10 @@ function compute(S, T) {
       for (const c of a) if (!isMeasured(tls[c.id], d)) { W += 1 / k; slots.push([d, c.id, 1 / k]); }
     }
     const R = (B ?? 0) - spentCard - plannedIn;
-    const est = B != null && W > 0 ? Math.max(0, R) : 0;
+    // 記録のない日には残りの予算を置く。予算を超えた・残りが少ないときも、少なくとも予算のペース（予算÷その月の日数）で使う前提
+    const paceDay = B != null && B > 0 ? B / dim(parse(ms).getFullYear(), parse(ms).getMonth()) : 0;
+    const est = B != null && W > 0 ? Math.max(0, R, paceDay * W) : 0;
+    const floored = B != null && W > 0 && paceDay * W > Math.max(0, R) + 0.5;
     const rate = W > 0 ? est / W : 0;
     let income = 0, fixed = 0, incomeEst = false;
     for (const f of S.flows) for (const o of flowOccurrences(f, ms, me)) {
@@ -596,8 +644,8 @@ function compute(S, T) {
     for (const s of S.subs) if (cardById[s.cardId]) for (const ch of subCharges(s, before, me)) subs += ch.amount;
     const variable = spentCard + plannedIn + est;
     const row = {
-      mk, B, spentCard, plannedIn, chargeIn, plannedDone, used: spentCard + plannedDone, upcoming: plannedIn - plannedDone,
-      remaining: R, W, est, rate, slots, income, incomeEst, fixed, subs, variable, special,
+      mk, B, spentCard, plannedIn, chargeIn, instIn, plannedDone, used: spentCard + plannedDone, upcoming: plannedIn - plannedDone,
+      remaining: R, W, est, rate, slots, paceDay, floored, income, incomeEst, fixed, subs, variable, special,
       net: income - fixed - subs - variable - special,
       status: mk < nowMk ? 'past' : mk === nowMk ? 'now' : 'future',
       partial: mk < nowMk && W > 0,
@@ -633,7 +681,7 @@ function compute(S, T) {
       const since = sinceOf(card);
       const D = snap ? snap.date : since && addDays(since, -1) < start ? addDays(since, -1) : start;
       const cycles = {};
-      const get = c => cycles[c] || (cycles[c] = { base: 0, bud: 0, plan: 0, subs: 0, subsIn: 0, final: false, kind: 'open' });
+      const get = c => cycles[c] || (cycles[c] = { base: 0, bud: 0, plan: 0, subs: 0, subsIn: 0, inst: 0, final: false, kind: 'open' });
       if (st) for (const o of st.closed) { const g = get(o.c); g.base = o.amount; g.final = o.kind === 'confirmed'; g.kind = o.kind; }
       const cc = cycleOf(card, D); get(cc).base = st ? st.unconf : 0;
       for (const s of S.subs) if (s.cardId === card.id) {
@@ -663,9 +711,14 @@ function compute(S, T) {
           if (amt > 0) { const g = get(c); g.base = amt; g.final = b.kind === 'confirmed'; g.kind = b.kind; g.paid = true; }
         }
       }
+      // 分割の支払い（元金＋手数料）を、その締めの引落しに足す
+      for (const it of card.installs || []) for (const r of installPlan(card, it).rows) if (r.pay > start) {
+        const g = get(r.c); g.inst += r.amount;
+        if (!g.inst0) g.inst0 = []; g.inst0.push({ name: it.name || '分割払い', k: r.k, n: Number(it.count), amount: r.amount });
+      }
       for (const [c, v] of Object.entries(cycles)) {
         const p = paymentFor(card, c);
-        const total = Math.round(v.base + v.bud + v.plan + v.subs);
+        const total = Math.round(v.base + v.bud + v.plan + v.subs + v.inst);
         if (p > start && p <= end && total > 0) {
           const item = { closing: c, pay: p, ...v, total };
           info.pays.push(item);
@@ -772,7 +825,7 @@ function bankEvents(S, C, from, to) {
         const pay = paymentFor(card, c);
         if (pay < from) continue; if (pay > hTo) break;
         const b = C.bills[card.id][c];
-        const amt = b ? Number(b.amount) : 0;
+        const amt = (b ? Number(b.amount) : 0) + instAt(card, c);
         if (amt) out.push({ date: pay, amount: -amt, kind: 'card', label: card.name + ' 引落' });
       }
     }
@@ -824,6 +877,8 @@ function migrate(st, T) {
   let legacyDaily = 0;
   for (const c of st.cards) {
     c.bills = c.bills || {}; if (c.confirmAfter == null) c.confirmAfter = 15;
+    c.installs = (Array.isArray(c.installs) ? c.installs : []).filter(it => it && isISO(it.date) && Number(it.amount) > 0 && INSTALL_FEE[Number(it.count)] != null)
+      .map(it => { const x = { ...it, amount: Math.round(Number(it.amount)), count: Number(it.count), delay: Math.max(0, Math.min(2, Math.round(Number(it.delay) || 0))), inBudget: !!it.inBudget }; if (!isISO(x.notIn || '')) delete x.notIn; return x; });
     if (c.daily == null) c.daily = true;
     if (c.since != null && !isISO(c.since)) delete c.since;
     if (c.dailyEst) legacyDaily += Number(c.dailyEst) || 0;
@@ -909,15 +964,20 @@ const commit = () => { save(); closeSheet(); render(true); };
 
 /* ---------- 見通し ---------- */
 function breakText(i) {
+  const inst = i.inst || 0;
   if (i.kind !== 'open') {
-    let t = `${kindLabel(i.kind)} ${yen(i.base)}`;
-    if (i.subsIn + i.subs > 0) t += `（うちサブスク ${yen(i.subsIn + i.subs)}）`;
+    let t = `${kindLabel(i.kind)} ${yen(i.base + inst)}`;
+    const sub = [];
+    if (i.subsIn + i.subs > 0) sub.push(`サブスク ${yen(i.subsIn + i.subs)}`);
+    if (inst) sub.push(`分割 ${yen(inst)}`);
+    if (sub.length) t += `（うち${sub.join('・')}）`;
     return t;
   }
   const parts = [`入力済み ${yen(i.base)}`];
   if (i.bud >= 1) parts.push(`予算から ${yen(i.bud)}`);
   if (i.plan) parts.push(`予定 ${yen(i.plan)}`);
   if (i.subs) parts.push(`サブスク ${yen(i.subs)}`);
+  if (inst) parts.push(`分割 ${yen(inst)}`);
   return parts.join(' ＋');
 }
 function budgetBlock(C) {
@@ -947,6 +1007,7 @@ function budgetBlock(C) {
     <div class="bhead"><span class="lbl">${fmtM(mk)} あと使える</span><button class="btn small ghost" data-act="budget">予算 ${yen(b.B)}</button></div>
     <div class="big num ${over ? 'neg' : ''}">${over ? `${yen(-b.remaining)} オーバー` : yen(b.remaining)}</div>
     <div class="bsub">${over ? '予算を超えている' : `1日あたり <span class="num">${yen(b.perDay)}</span>（今日を入れて残り${b.daysLeft}日）`}</div>
+    ${b.floored ? `<div class="bsub">見通しでは、これからも1日 <span class="num">${yen(b.paceDay)}</span>（予算のペース）で使う前提</div>` : ''}
     <div class="bar" role="img" aria-label="使った ${yen(b.used)}、予定 ${yen(b.upcoming)}"><i class="u" style="width:${usedW}%"></i><i class="p" style="width:${planW}%"></i></div>
     <div class="bstats"><span><i class="dot u"></i>使った <span class="num">${yen(b.used)}</span></span><span><i class="dot p"></i>予定 <span class="num">${yen(b.upcoming)}</span></span></div>
     ${notes.length ? `<ul class="notes">${notes.map(n => `<li>${n}</li>`).join('')}</ul>` : ''}
@@ -1094,12 +1155,13 @@ function monthKv(m) {
     <span class="k">サブスク</span><span class="v">${yen(m.subs)}</span>
     <span class="k">変動費<span class="kd">${m.B != null ? `予算 ${yen(m.B)}` : '予算未設定'}</span></span><span class="v">${yen(m.variable)}</span>
     ${m.status !== 'future' ? `<span class="k sub2">うちカードで使った</span><span class="v sub2">${yen(m.spentCard)}</span>` : ''}
-    ${m.plannedIn - m.chargeIn ? `<span class="k sub2">うち出費（予定と記録）</span><span class="v sub2">${yen(m.plannedIn - m.chargeIn)}</span>` : ''}
+    ${m.plannedIn - m.chargeIn - m.instIn ? `<span class="k sub2">うち出費（予定と記録）</span><span class="v sub2">${yen(m.plannedIn - m.chargeIn - m.instIn)}</span>` : ''}
+    ${m.instIn ? `<span class="k sub2">うち分割払い（支払総額）</span><span class="v sub2">${yen(m.instIn)}</span>` : ''}
     ${m.chargeIn ? `<span class="k sub2">うちPayPay（チャージ）</span><span class="v sub2">${yen(m.chargeIn)}</span>` : ''}
-    ${m.est >= 1 ? `<span class="k sub2">うち残りの予算（見込み）</span><span class="v sub2">${yen(m.est)}</span>` : ''}
+    ${m.est >= 1 ? `<span class="k sub2">うち記録のない日の見込み</span><span class="v sub2">${yen(m.est)}</span>` : ''}
     <span class="k">予算外の出費</span><span class="v">${yen(m.special)}</span>
     <span class="k"><strong>収支</strong></span><span class="v mnet"><strong>${syen(m.net)}</strong></span>
-  </div><p class="hint">カードの支出は使った月で数える。記録のない日は、その月の残りの予算を使ったとみなす。</p></section>`;
+  </div><p class="hint">カードの支出は使った月で数える。記録のない日は、その月の残りの予算を使ったとみなす（予算を超えたあとも、少なくとも1日あたり予算のペースで使うとみなす）。</p></section>`;
 }
 const methodName = t => t === 'bank' ? '口座・現金' : t === 'paypay' ? 'PayPay' : (S.cards.find(c => c.id === t) || {}).name || '（削除したカード）';
 const methodOrder = () => [...S.cards.map(c => c.id), 'paypay', 'bank'];
@@ -1212,8 +1274,9 @@ function renderCards(C) {
       const use = prev ? usageBetween(card, prev, s, bills) : null;
       last = `<div class="kv">
         <span class="k">最終入力（${fmtD(s.date)}）</span><span class="v">利用可能 ${yen(s.available)}</span>
-        ${st.closed.map(o => `<span class="k">${fmtD(o.c)}締め・${kindLabel(o.kind)}${o.waiting ? `（${fmtD(o.pay)}引落済み・枠の戻り待ち）` : ''} <button class="btn small ghost" data-act="bill" data-id="${card.id}" data-c="${o.c}">直す</button></span><span class="v">${yen(o.amount)}</span>`).join('')}
-        <span class="k">締め後の利用</span><span class="v">${yen(st.unconf)}</span>
+        ${st.closed.map(o => `<span class="k">${fmtD(o.c)}締め・${kindLabel(o.kind)}${o.waiting ? `（${fmtD(o.pay)}引落済み・枠の戻り待ち）` : ''} <button class="btn small ghost" data-act="bill" data-id="${card.id}" data-c="${o.c}">直す</button></span><span class="v">${yen(o.amount + instAt(card, o.c))}</span>`).join('')}
+        <span class="k">締め後の利用${(card.installs || []).length ? '（分割を除く）' : ''}</span><span class="v">${yen(st.unconf)}</span>
+        ${instOutstanding(card, s) ? `<span class="k">分割の元金の残り</span><span class="v">${yen(instOutstanding(card, s))}</span>` : ''}
         ${use != null ? `<span class="k">前回（${fmtD(prev.date)}）からの利用</span><span class="v">${use < 0 ? `${yen(use)} <span class="tag">返品・反映ずれ?</span>` : '+' + yen(use)}</span>` : ''}
       </div>${st.neg ? `<p class="hint" style="color:var(--card)">締め分の金額が利用総額（限度額−利用可能額）を ${yen(-st.neg)} 上回っている。引落し後の枠の戻りがまだか、締め分の金額が実際より大きい可能性がある。</p>` : ''}`;
     }
@@ -1295,12 +1358,21 @@ function renderFlows(C) {
   const planRow = p => `<div class="row" data-act="editPlan" data-id="${p.id}">
       <div><div class="rn">${esc(p.name)}</div><div class="rm">${fmtD(p.date)}・${esc(payName(p))}${p.inBudget ? '' : '・予算外'}</div></div>
       <div class="ra out">${yen(p.amount)}</div></div>`;
+  const insts = S.cards.flatMap(c => (c.installs || []).map(it => ({ c, it, pl: installPlan(c, it) }))).sort((a, b) => a.it.date < b.it.date ? 1 : -1);
+  const instRow = ({ c, it, pl }) => { const nx = pl.rows.find(r => r.pay > C.T); const left = pl.rows.filter(r => r.pay > C.T).length;
+    return `<div class="row" data-act="editInst" data-id="${it.id}">
+      <div><div class="rn">${esc(it.name || '分割払い')}</div><div class="rm">${fmtD(it.date)}・${esc(c.name)}・${it.count}回・毎月 ${yen(pl.per)}${it.inBudget ? '' : '・予算外'}<br>${nx ? `残り${left}回・次は${fmtD(nx.pay)}` : '払い終わり'}</div></div>
+      <div class="ra out">${yen(pl.total)}</div></div>`; };
+  const instNow = insts.filter(x => x.pl.rows.some(r => r.pay > C.T)), instDone = insts.filter(x => !x.pl.rows.some(r => r.pay > C.T));
   const plans = S.planned.slice().sort((a, b) => a.date < b.date ? -1 : 1);
   const upcoming = plans.filter(p => p.date >= C.T), past = plans.filter(p => p.date < C.T).reverse();
   $('#view').innerHTML = `
     <div class="sec-head"><h3>出費（予定と記録）</h3><button class="btn small" data-act="addPlan">追加</button></div>
     ${upcoming.map(planRow).join('') || '<p class="hint">これから出ていくお金を前もって入れておく。予算内にすると、その月に使える額から差し引く。</p>'}
     ${past.length ? `<details><summary>過ぎた出費（${past.length}件）</summary><div style="margin-top:8px">${past.map(planRow).join('')}</div></details>` : ''}
+    <div class="sec-head"><h3>分割払い</h3><button class="btn small" data-act="addInst">追加</button></div>
+    ${instNow.map(instRow).join('') || '<p class="hint">カードで分割にした買い物。カード・金額・回数を選ぶと、毎月の支払いをそのカードの引落しに足す。</p>'}
+    ${instDone.length ? `<details><summary>払い終わった分割（${instDone.length}件）</summary><div style="margin-top:8px">${instDone.map(instRow).join('')}</div></details>` : ''}
     <div class="sec-head"><h3>収入</h3><button class="btn small" data-act="addFlow" data-kind="in">追加</button></div>
     ${ins.map(row).join('') || '<p class="hint">給与・仕送りなどを登録する。毎月同じ額なら「毎月固定」、額が変わるなら「毎月変動」。</p>'}
     <div class="sec-head"><h3>口座からの支出</h3><button class="btn small" data-act="addFlow" data-kind="out">追加</button></div>
@@ -1321,10 +1393,11 @@ function renderSettings() {
     <h3>計算のきまり</h3>
     <p class="hint">・予算は変動費（カードの日常利用と、予算内の出費予定）が対象。家賃などの固定費とサブスクは別に引く。<br>
     ・使った額は、各カードの利用可能額の変化から出す。サブスクと予算外の出費予定の分は差し引く。入力のあいだが月や締め日をまたぐときは、記録した出費・サブスクの日付を使い、残りはローテーションと予算のペースで割り振る。<br>
-    ・残りの予算は、まだ記録のない日に均等に割り振る。各日は「締め日を直近で過ぎたカード」で払う想定（締め日当日はまだ前のカード）。同じ締め日のカードが複数あれば等分する。<br>
+    ・残りの予算は、まだ記録のない日に均等に割り振る。予算を超えた・残りが少ないときも、記録のない日には少なくとも予算のペース（予算÷その月の日数）を置く。各日は「締め日を直近で過ぎたカード」で払う想定（締め日当日はまだ前のカード）。同じ締め日のカードが複数あれば等分する。<br>
     ・カードの引落日が土日・祝日・年末年始（12月31日〜1月3日）なら次の平日として計算する。祝日は祝日法の規則から計算していて、春分・秋分の日は計算式による推定。<br>
     ・カードは「入力した時点の限度額−利用可能額」を未引落の利用総額とみなす。締め日をまたいだ入力では、上と同じ割り振りで締め分を推定する。確定額や自分の推定を入れた締めは、その額を優先する。<br>
     ・同じ日に入金と出金がある場合、先に出金を引いた残高で警告を判定する。<br>
+    ・分割払いは、買った月に支払総額（元金＋手数料）を「使った」（予算外にしたものは予算外の出費）に入れ、毎月の支払いを1回目から順にそのカードの引落しに足す。手数料は、楽天（利用時の指定・あとから分割）・三菱UFJ（2026年11月以降の利用）・セゾンのうち、その回数でいちばん高い100円あたりの手数料で計算する。カードの利用可能額からは分割の元金の残りを除いて計算し、確定額・推定は分割を含む明細の額として入れる。<br>
     ・PayPayは、チャージした額をその日に使ったとみなす。予算内のチャージは予算の「使った」に入れ、予算外にしたチャージは予算外の出費に入れる。口座からはチャージした日に引く。<br>
     ・まとめの週は月曜〜日曜。今週・今月は、前の週・月の同じ曜日・日付までと比べる。カードの利用は入力のあいだを割り振った推定を含む。過去の口座残高は、入れた残高と登録した入出金から計算した推定。</p>
     <div class="sheet-actions" style="margin-top:32px"><button class="btn danger" data-act="reset">すべてのデータを削除</button></div>`;
@@ -1473,6 +1546,81 @@ function planSheet(plan) {
   });
 }
 
+function installSheet(it, owner) {
+  if (!S.cards.length) return fail('先にカードを登録する');
+  const cur = owner || activeOn(S, today())[0] || S.cards[0];
+  const x = it || { name: '', date: today(), amount: '', count: 3, delay: 0, inBudget: false };
+  openSheet(it ? '分割払いを編集' : '分割払いを追加', `
+    <div class="f"><label for="iname">名前</label><input id="iname" value="${esc(x.name || '')}" placeholder="例 ノートパソコン"></div>
+    <div class="f"><label for="icard">カード</label><select id="icard">${S.cards.map(c => `<option value="${c.id}" ${c.id === cur.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
+    <div class="two">
+      <div class="f"><label for="idate">買った日</label><input id="idate" type="date" value="${x.date}"></div>
+      <div class="f"><label for="iamt">金額（元金）</label><input id="iamt" inputmode="numeric" value="${x.amount}" placeholder="例 120000"></div>
+    </div>
+    <div class="two">
+      <div class="f"><label for="icnt">回数</label><select id="icnt">${INSTALL_COUNTS.map(n => `<option value="${n}" ${Number(x.count) === n ? 'selected' : ''}>${n}回</option>`).join('')}</select></div>
+      <div class="f"><label for="idel">1回目の引落し</label><select id="idel"></select></div>
+    </div>
+    <div class="f"><span class="flabel">予算</span>${seg('ib', [['1', '予算内'], ['0', '予算外（特別な出費）']], x.inBudget ? '1' : '0')}</div>
+    <div id="iq"></div>
+    <div class="preview" id="ipv"></div>
+    <p class="hint">手数料は、楽天・三菱UFJ・セゾンのうち、その回数でいちばん高い率で計算する。買った月に支払総額（元金＋手数料）を「使った」に入れ（予算外にしたものは予算外の出費）、毎月の支払いはそのカードの引落しに足す。あとから分割にした買い物は、1回目の引落しを明細に合わせる。</p>
+    <div class="sheet-actions">${it ? '<button class="btn danger" id="del">削除</button>' : ''}<button class="btn primary" id="ok">保存</button></div>`, () => {
+    const card = () => S.cards.find(c => c.id === val('icard'));
+    const temp = () => ({ date: val('idate'), amount: num(val('iamt')), count: Number(val('icnt')), delay: Number($('#idel').value || 0) });
+    const drawDelay = () => {
+      const c = card(); const d = val('idate'); if (!c || !isISO(d)) return;
+      const keep = $('#idel').value || String(x.delay || 0);
+      const c0 = parse(cycleOf(c, d));
+      $('#idel').innerHTML = [0, 1, 2].map(k => `<option value="${k}" ${String(k) === keep ? 'selected' : ''}>${fmtD(paymentFor(c, closingIn(c, c0.getFullYear(), c0.getMonth() + k)))}${k ? `（${k}か月あと）` : ''}</option>`).join('');
+      const sn = (c.snaps || []).find(z => z.date === d);   // 買った日に入れた利用可能額があれば、この買い物が入っているか聞く
+      $('#iq').innerHTML = sn ? `<div class="f" id="iqf"><span class="flabel">${fmtD(d)}に入れた利用可能額（${yen(sn.available)}）に、この買い物はもう入っている？</span>${seg('iin', [['in', '入っている'], ['out', 'まだ入っていない']], it && owner === c && it.notIn === d ? 'out' : 'in')}
+        <p class="hint">前の入力からの利用額を見て、ありそうなほうを選んである。</p></div>` : '';
+      if (sn) { $('#iqf').querySelectorAll('input').forEach(i => i.onchange = () => { $('#iqf').dataset.touched = '1'; }); if (it && owner === c) $('#iqf').dataset.touched = '1'; }
+      guessIn();
+    };
+    // 入っているとみなすと前の入力からの利用がマイナスになるなら、まだ入っていない
+    const guessIn = () => {
+      const f = $('#iqf'); if (!f || f.dataset.touched) return;
+      const c = card(); const t = temp(); const sn = (c.snaps || []).find(z => z.date === t.date);
+      const prevSn = (c.snaps || []).filter(z => z.date < t.date).pop();
+      let pick = 'in';
+      if (sn && prevSn && !isNaN(t.amount) && t.amount > 0) {
+        const fake = { ...c, installs: [...(c.installs || []).filter(y => y !== it), { ...t }] };
+        if (usageBetween(fake, prevSn, sn, deriveBills(fake, null, makeCtx(S))) < -1000) pick = 'out';
+      }
+      f.querySelector(`input[value=${pick}]`).checked = true;
+    };
+    const preview = () => {
+      const c = card(); const t = temp(); const pv = $('#ipv');
+      if (!c || !isISO(t.date) || isNaN(t.amount) || t.amount <= 0) { pv.className = 'preview'; pv.textContent = '金額を入れると、毎月の支払額が出る。'; return; }
+      const pl = installPlan(c, t);
+      pv.className = 'preview';
+      pv.innerHTML = `手数料 ${yen(pl.fee)}（100円あたり ${INSTALL_FEE[t.count].toFixed(2)}円）・支払総額 ${yen(pl.total)}<br>毎月 ${yen(pl.per)}${pl.first !== pl.per ? `（1回目だけ ${yen(pl.first)}）` : ''}・${fmtD(pl.rows[0].pay)}〜${fmtD(pl.rows[pl.rows.length - 1].pay)}の${t.count}回`;
+    };
+    $('#idate').onchange = () => { drawDelay(); preview(); }; $('#icard').onchange = () => { drawDelay(); preview(); };
+    $('#iamt').oninput = () => { guessIn(); preview(); }; $('#icnt').onchange = () => { guessIn(); preview(); }; $('#idel').onchange = preview;
+    drawDelay(); preview();
+    $('#ok').onclick = () => {
+      const c = card(); const t = temp();
+      if (!c || !isISO(t.date) || isNaN(t.amount) || t.amount <= 0) return fail('カード・買った日・金額（1円以上）を入れる');
+      if (!it) {
+        const tot = installPlan(c, t).total;
+        const dup = S.planned.filter(q => q.pay === c.id && Math.abs(daysBetween(q.date, t.date)) <= 7 && [Math.round(t.amount), tot].includes(Math.round(Number(q.amount))));
+        if (dup.length && confirm(`${dup.map(q => `${fmtD(q.date)}の「${q.name}」${yen(q.amount)}`).join('、')}を${c.name}払いの出費として入れてある。同じ買い物なら二重に数えるので、出費のほうを削除する？`)) S.planned = S.planned.filter(q => !dup.includes(q));
+      }
+      const target = it || { id: uid(), at: new Date().toISOString() };
+      Object.assign(target, { name: val('iname').trim(), date: t.date, amount: Math.round(t.amount), count: t.count, delay: t.delay, inBudget: radio('ib') === '1' });
+      if (radio('iin') === 'out') target.notIn = t.date; else delete target.notIn;
+      if (it && owner !== c) owner.installs = (owner.installs || []).filter(y => y !== it);
+      c.installs = c.installs || [];
+      if (!c.installs.includes(target)) c.installs.push(target);
+      commit();
+    };
+    if (it) $('#del').onclick = () => { if (confirm(`${it.name || '分割払い'} を削除する`)) { owner.installs = owner.installs.filter(y => y !== it); commit(); } };
+  });
+}
+
 function cardSheet(card) {
   const c = card || { name: '', limit: '', closeDay: 15, payDay: 10, payOffset: 1, confirmAfter: 15, daily: true };
   openSheet(card ? 'カードを編集' : 'カードを追加', `
@@ -1513,8 +1661,8 @@ function cardSheet(card) {
     };
     if (card) $('#del').onclick = () => {
       const ns = S.subs.filter(s => s.cardId === card.id).length;
-      const np = S.planned.filter(p => p.pay === card.id).length;
-      const extra = [ns ? `このカードで払うサブスク${ns}件` : '', np ? `このカードで払う出費予定${np}件` : ''].filter(Boolean).join('と');
+      const np = S.planned.filter(p => p.pay === card.id).length; const ni = (card.installs || []).length;
+      const extra = [ns ? `このカードで払うサブスク${ns}件` : '', np ? `このカードで払う出費予定${np}件` : '', ni ? `分割払い${ni}件` : ''].filter(Boolean).join('と');
       if (!confirm(`${card.name} を削除する。入力の履歴${extra ? `と、${extra}` : ''}も消える。`)) return;
       S.cards = S.cards.filter(x => x !== card);
       S.subs = S.subs.filter(s => s.cardId !== card.id);
@@ -1548,8 +1696,9 @@ function snapSheet(card, edit) {
         const p = paymentFor(card, c);
         if (p > D) continue;
         const recent = prev ? (p > prev.date || (prev.pending || []).includes(c)) : daysBetween(p, D) <= 10;
-        const amt = bills[c] ? Number(bills[c].amount) : 0;
-        if (recent && amt > 0) out.push({ c, p, amt });
+        const amt = bills[c] ? Number(bills[c].amount) : 0;   // 分割を除いた額
+        const disp = amt + instAt(card, c), rest = amt + instPrinAt(card, c);   // 明細の額／枠が戻る額
+        if (recent && disp > 0) out.push({ c, p, amt: rest, disp });
       }
       return out;
     };
@@ -1579,7 +1728,7 @@ function snapSheet(card, edit) {
       cands = payCands(D);
       const editing = edit && edit.date === D;
       if (cands.length) h += `<div class="conf-box">${cands.map(o => `<div class="f pw" data-c="${o.c}" ${editing ? 'data-touched="1"' : ''} style="margin-top:6px">
-          <span class="flabel">${fmtD(o.p)}の引落し（${fmtD(o.c)}締め ${yen(o.amt)}）の分は、この利用可能額にもう戻っている？</span>
+          <span class="flabel">${fmtD(o.p)}の引落し（${fmtD(o.c)}締め ${yen(o.disp)}）の分は、この利用可能額にもう戻っている？</span>
           ${seg('pw_' + o.c, [['back', '戻っている'], ['wait', 'まだ戻っていない']], editing && (edit.pending || []).includes(o.c) ? 'wait' : 'back')}</div>`).join('')}
           <p class="hint">引落しのあと、カード会社の利用可能額に反映されるまで数日かかることがある。前回の入力から考えてありそうなほうを選んである。</p></div>`;
       $('#extra').innerHTML = h;
@@ -1606,8 +1755,9 @@ function snapSheet(card, edit) {
       const bills = deriveBills(base, t, makeCtx(S));
       body.querySelectorAll('.ex').forEach(i => {
         const b = bills[i.dataset.c];
-        if (i.dataset.kind === 'estimate' && !i.dataset.touched) i.value = (b && b.kind === 'auto' && others.length) ? b.amount : '';
-        if (i.dataset.kind === 'confirmed') i.placeholder = b ? `今の推定 ${b.amount}` : '';
+        const ia = instAt(card, i.dataset.c);   // 入れる額は分割を含む明細の額
+        if (i.dataset.kind === 'estimate' && !i.dataset.touched) i.value = (b && b.kind === 'auto' && others.length) ? b.amount + ia : '';
+        if (i.dataset.kind === 'confirmed') i.placeholder = b ? `今の推定 ${b.amount + ia}` : '';
       });
       preview();
     };
@@ -1624,7 +1774,9 @@ function snapSheet(card, edit) {
       if (!t) { pv.className = 'preview'; pv.textContent = '利用可能額だけで保存できる。'; return; }
       const fake = { ...base, bills: { ...(card.bills || {}), ...collect() } };
       const bills = deriveBills(fake, t, makeCtx(S)); const st = stateAt(fake, t, bills); const prev = prevOf(t.date);
-      let txt = `利用総額 ${yen(st.U)}` + (st.closed.length ? `（締め分 ${yen(st.closed.reduce((x, o) => x + o.amount, 0))}／締め後 ${yen(st.unconf)}）` : '') + '。';
+      const io = instOutstanding(fake, t);
+      const parts = [io ? `分割の元金の残り ${yen(io)}` : '', st.closed.length ? `締め分${io ? '（分割を除く）' : ''} ${yen(st.closed.reduce((x, o) => x + o.amount, 0))}` : '', st.closed.length || io ? `締め後 ${yen(st.unconf)}` : ''].filter(Boolean);
+      let txt = `利用総額 ${yen(unpaidRaw(fake, t))}` + (parts.length ? `（${parts.join('／')}）` : '') + '。';
       let bad = false;
       if (prev) {
         const u = usageBetween(fake, prev, t, bills);
@@ -1647,6 +1799,7 @@ function snapSheet(card, edit) {
       if (t.date > today()) return fail('未来の日付は入れられない');
       if (edit && t.date !== edit.date && others.some(x => x.date === t.date) && !confirm(`${fmtD(t.date)}の入力がすでにある。置き換える？`)) return;
       card.bills = { ...(card.bills || {}), ...collect() };
+      if (!edit) for (const it of card.installs || []) if (it.notIn === t.date) delete it.notIn;   // 分割を記録したあとの入力には、その買い物が入っている
       card.snaps = others.filter(x => x.date !== t.date); card.snaps.push(t);
       card.snaps.sort((a, b) => a.date < b.date ? -1 : 1);
       if (card.snaps[card.snaps.length - 1] === t) card.limit = t.limit;   // いちばん新しい入力ならカードの設定もそろえる
@@ -1657,12 +1810,13 @@ function snapSheet(card, edit) {
 }
 
 function billSheet(card, c) {
-  const bills = deriveBills(card, null, makeCtx(S)); const cur = bills[c];
+  const bills = deriveBills(card, null, makeCtx(S)); const cur = bills[c]; const ia = instAt(card, c);
+  const own = card.bills && card.bills[c];
   const confDefault = today() >= askFrom(card, c) || (cur && cur.kind === 'confirmed');
   openSheet(`${fmtD(c)}締めの金額`, `
-    <p class="hint">${fmtD(paymentFor(card, c))}に引き落とされる分。今は ${cur ? `${kindLabel(cur.kind)} ${yen(cur.amount)}` : '未設定'}。</p>
+    <p class="hint">${fmtD(paymentFor(card, c))}に引き落とされる分。今は ${cur || ia ? `${kindLabel(cur ? cur.kind : 'none')} ${yen((cur ? cur.amount : 0) + ia)}` : '未設定'}。${ia ? `この締めには分割の支払い ${yen(ia)} が入っている。明細の合計（分割を含む）を入れる。` : ''}</p>
     <div class="f"><span class="flabel">種類</span>${seg('bk', [['confirmed', '確定額'], ['estimate', '自分の推定']], confDefault ? 'confirmed' : 'estimate')}</div>
-    <div class="f"><label for="bv">金額</label><input id="bv" inputmode="numeric" value="${cur && cur.kind !== 'auto' ? cur.amount : ''}" placeholder="${cur ? cur.amount : ''}"></div>
+    <div class="f"><label for="bv">金額</label><input id="bv" inputmode="numeric" value="${own ? own.amount : ''}" placeholder="${cur ? cur.amount + ia : ia || ''}"></div>
     <div class="sheet-actions">${card.bills && card.bills[c] ? '<button class="btn" id="auto">自動推定に戻す</button>' : ''}<button class="btn primary" id="ok">保存</button></div>`, () => {
     $('#ok').onclick = () => {
       const a = num(val('bv')); if (isNaN(a) || a < 0) return fail('金額を入れる');
@@ -1822,6 +1976,8 @@ document.addEventListener('click', e => {
     case 'sumPrev': sumOffset--; render(true); break;
     case 'sumNext': sumOffset++; render(true); break;
     case 'editPlan': planSheet(S.planned.find(p => p.id === id)); break;
+    case 'addInst': installSheet(null, null); break;
+    case 'editInst': { const c = S.cards.find(c => (c.installs || []).some(x => x.id === id)); if (c) installSheet(c.installs.find(x => x.id === id), c); break; }
     case 'addCard': cardSheet(null); break;
     case 'editCard': cardSheet(S.cards.find(c => c.id === id)); break;
     case 'snap': snapSheet(S.cards.find(c => c.id === id)); break;
