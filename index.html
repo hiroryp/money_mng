@@ -2,6 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
+<meta name="app-version" content="2026-12-06.f13c4b">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -58,6 +59,8 @@
   .verdict { margin-top: 12px; padding: 12px 14px; border-radius: 10px; border-left: 3px solid var(--bal);
              background: rgba(92,194,173,.08); font-size: 14px; }
   .verdict.warn { border-left-color: var(--warn); background: rgba(232,176,74,.09); }
+  .warn-t { color: var(--warn); }
+  .toast { position: fixed; left: 16px; right: 16px; bottom: calc(84px + env(safe-area-inset-bottom)); z-index: 60; background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; font-size: 14px; box-shadow: 0 8px 24px rgba(0,0,0,.35); transition: opacity .4s; }
   .verdict.danger { border-left-color: var(--card); background: rgba(228,111,122,.10); }
   .verdict strong { font-weight: 700; }
   .notes { margin-top: 8px; font-size: 12.5px; color: var(--muted); }
@@ -370,6 +373,38 @@ function instOutstanding(card, sn) {
     for (const r of installPlan(card, it).rows) if (!(r.pay <= sn.date && !pend.includes(r.c))) v += r.principal;
   }
   return v;
+}
+// 分割の「買った日」が、その買い物がもう入っている入力より後になっていないか。
+// そうなっていると、その入力から次の入力までの利用がマイナスに出る（あとから分割で、旅行の日などを入れた場合）。
+// 直前の入力の日に買ったことにすると両側ともマイナスでなくなるなら、その日を提案する（1回目の引落しは変えない）
+function instDateIssues(S, bills, ctx) {
+  const out = [];
+  for (const card of S.cards) for (const it of card.installs || []) {
+    const sn = card.snaps || [];
+    const i = sn.findIndex(z => z.date > it.date || (z.date === it.date && it.notIn !== z.date));
+    if (i < 2) continue;   // 前後の入力で確かめられるときだけ
+    const a = sn[i - 1], b = sn[i];
+    const u = usageBetween(card, a, b, bills[card.id]);
+    if (u >= -1000 || u > -0.5 * Number(it.amount)) continue;   // 買い物の額に近いマイナスのときだけ
+    // そのあいだに引落しがあるなら、確定額が入っているときだけ（推定の誤差でマイナスになることがあるため）
+    let unsure = false;
+    for (let c = cycleOf(card, addDays(sn[i - 2].date, -70)); c <= b.date; c = cycleOf(card, addDays(c, 1))) {
+      const p = paymentFor(card, c);
+      if (p > sn[i - 2].date && p <= b.date && !(card.bills && card.bills[c] && card.bills[c].kind === 'confirmed')) unsure = true;
+      if (c > sn[i - 2].date && p <= b.date) unsure = true;   // 締め日と引落日の両方が入る区間（前からの制約）
+    }
+    if (unsure) continue;
+    const idx = c => { const d = parse(c); return d.getFullYear() * 12 + d.getMonth(); };
+    const firstC = installPlan(card, it).rows[0].c;
+    const delay = idx(firstC) - idx(cycleOf(card, a.date));
+    if (delay < 0 || delay > 2) continue;
+    const fixed = { ...it, date: a.date, delay }; delete fixed.notIn;
+    const moved = { ...card, installs: card.installs.map(y => y === it ? fixed : y) };
+    const mb = deriveBills(moved, null, ctx);
+    const u2 = usageBetween(moved, a, b, mb), u1 = usageBetween(moved, sn[i - 2], a, mb);
+    if (u2 >= -1000 && u1 >= -1000) out.push({ cardId: card.id, id: it.id, date: a.date, delay, from: it.date, to: b.date, usage: u, after: [u1, u2] });
+  }
+  return out;
 }
 // 未引落の利用総額 = 入力した時点の限度額 − 利用可能額（限度額を後から変えても過去の記録は変わらない）
 const unpaidRaw = (card, sn) => Number(sn.limit != null ? sn.limit : card.limit) - Number(sn.available);
@@ -757,7 +792,7 @@ function compute(S, T) {
       view: { series: vs, minI: vMin },
       firstNeg: vs.find(p => p.low < 0), firstSafe: vs.find(p => p.low < S.safeLine) };
   }
-  return { T, months, byMk, budgetNow, forecast, cardInfo, tls, bills, act, paypay: paypayBalance(S, T), absorbed };
+  return { T, months, byMk, budgetNow, forecast, cardInfo, tls, bills, act, paypay: paypayBalance(S, T), absorbed, instIssues: instDateIssues(S, bills, ctx) };
 }
 
 /* ---------- 週・月のまとめ ---------- */
@@ -1037,6 +1072,7 @@ function renderHome(C) {
     if (!s) { notes.push(`${esc(c.name)}：利用可能額が未入力`); continue; }
     for (const cl of pendingConfirms(c, T, info.bills)) notes.push(`${esc(c.name)}：${fmtD(cl)}締めの確定額が未入力（カードタブから）`);
     if (info.st && info.st.neg) notes.push(`${esc(c.name)}：締め分の金額が利用総額を上回っている（カードタブで確認）`);
+    for (const q of (C.instIssues || []).filter(q => q.cardId === c.id)) notes.push(instIssueText(c, q));
   }
   if (!S.cards.length) notes.push('カードが未登録');
 
@@ -1361,7 +1397,7 @@ function renderFlows(C) {
   const insts = S.cards.flatMap(c => (c.installs || []).map(it => ({ c, it, pl: installPlan(c, it) }))).sort((a, b) => a.it.date < b.it.date ? 1 : -1);
   const instRow = ({ c, it, pl }) => { const nx = pl.rows.find(r => r.pay > C.T); const left = pl.rows.filter(r => r.pay > C.T).length;
     return `<div class="row" data-act="editInst" data-id="${it.id}">
-      <div><div class="rn">${esc(it.name || '分割払い')}</div><div class="rm">${fmtD(it.date)}・${esc(c.name)}・${it.count}回・毎月 ${yen(pl.per)}${it.inBudget ? '' : '・予算外'}<br>${nx ? `残り${left}回・次は${fmtD(nx.pay)}` : '払い終わり'}</div></div>
+      <div><div class="rn">${esc(it.name || '分割払い')}</div><div class="rm">${fmtD(it.date)}・${esc(c.name)}・${it.count}回・毎月 ${yen(pl.per)}${it.inBudget ? '' : '・予算外'}<br>${nx ? `残り${left}回・次は${fmtD(nx.pay)}` : '払い終わり'}${(C.instIssues || []).some(q => q.id === it.id) ? '<br><span class="warn-t">買った日を確かめる（見通しの注意を参照）</span>' : ''}</div></div>
       <div class="ra out">${yen(pl.total)}</div></div>`; };
   const instNow = insts.filter(x => x.pl.rows.some(r => r.pay > C.T)), instDone = insts.filter(x => !x.pl.rows.some(r => r.pay > C.T));
   const plans = S.planned.slice().sort((a, b) => a.date < b.date ? -1 : 1);
@@ -1387,6 +1423,10 @@ function renderSettings() {
   $('#view').innerHTML = `
     <div class="f"><label for="safe">安全ライン（これを下回る日を警告する）</label><input id="safe" inputmode="numeric" value="${S.safeLine}"></div>
     <div class="sheet-actions"><button class="btn primary" data-act="saveSafe">保存</button></div>
+    <h3>アプリの更新</h3>
+    <p class="hint">この版：${verLabel(APP_VERSION)}。GitHubに新しい index.html を上げたら押す。データはそのまま残る。</p>
+    <div class="sheet-actions"><button class="btn" data-act="checkUpdate">最新版を確認して更新</button></div>
+    <p class="hint" id="upd"></p>
     <h3>データ</h3>
     <p class="hint">データはこの端末のブラウザの中にだけ保存されている。Safariの履歴やデータを消すと一緒に消えるので、ときどき書き出しておく。</p>
     <div class="sheet-actions"><button class="btn" data-act="export">書き出す</button><button class="btn" data-act="import">読み込む</button></div>
@@ -1402,6 +1442,44 @@ function renderSettings() {
     ・まとめの週は月曜〜日曜。今週・今月は、前の週・月の同じ曜日・日付までと比べる。カードの利用は入力のあいだを割り振った推定を含む。過去の口座残高は、入れた残高と登録した入出金から計算した推定。</p>
     <div class="sheet-actions" style="margin-top:32px"><button class="btn danger" data-act="reset">すべてのデータを削除</button></div>`;
 }
+
+/* ================= アプリの更新 ================= */
+// GitHub Pages の index.html はブラウザに残った古いものが出ることがあるので、
+// 毎回ちがうURLで今公開されている版を読みにいき、新しければその版を読み込み直す
+const APP_VERSION = (document.querySelector('meta[name="app-version"]') || {}).content || '';
+const verLabel = v => /^\d{4}-\d{2}-\d{2}\./.test(v || '') ? `${fmtD(v.slice(0, 10))}の版（${v.slice(11)}）` : '番号のない版';
+function toast(msg) {
+  const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t);
+  setTimeout(() => { t.style.opacity = '0'; setTimeout(() => t.remove(), 500); }, 4000);
+}
+async function checkUpdate() {
+  const st = $('#upd'), btn = document.querySelector('[data-act=checkUpdate]');
+  const say = t => { if (st) st.textContent = t; };
+  if (btn) btn.disabled = true;
+  say('GitHubで公開されている版を確認している…');
+  try {
+    const base = location.pathname;
+    const r = await fetch(base + '?check=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const m = (await r.text()).match(/<meta name="app-version" content="([^"]*)"/);
+    const latest = m ? m[1] : '';
+    if (!/^\d{4}-\d{2}-\d{2}\./.test(latest)) { say('GitHubで公開されているのは、この更新ボタンがない前の版。新しい index.html を上げてから、少しおいてもう一度押す。'); return; }
+    if (latest === APP_VERSION) { say(`これが最新版（${verLabel(latest)}）。GitHubに上げたばかりなら、公開されるまで少しかかるので、数分おいてもう一度押す。`); return; }
+    if (latest.slice(0, 10) < APP_VERSION.slice(0, 10)) { say(`GitHubで公開されている版（${verLabel(latest)}）は、この版より古い。`); return; }
+    say(`新しい版（${verLabel(latest)}）を読み込む…`);
+    try { sessionStorage.setItem('updTo', latest); } catch (e) { }
+    try { await fetch(base, { cache: 'reload' }); } catch (e) { }   // ふつうのURLの古い控えも新しくしておく
+    location.replace(base + '?v=' + encodeURIComponent(latest) + location.hash);
+  } catch (e) {
+    say('確認できなかった（電波がない、またはGitHubにつながらない）。');
+  } finally { if (btn) btn.disabled = false; }
+}
+// 更新のあと：URLの ?v= を消し、うまく新しい版になったかを知らせる
+(() => {
+  let to = null; try { to = sessionStorage.getItem('updTo'); sessionStorage.removeItem('updTo'); } catch (e) { }
+  if (/[?&](v|check)=/.test(location.search)) { try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) { } }
+  if (to) setTimeout(() => toast(to === APP_VERSION ? `最新版に更新した（${verLabel(APP_VERSION)}）` : 'まだ前の版が出ている。少しおいてもう一度「最新版を確認して更新」を押す。'), 300);
+})();
 
 /* ================= シート ================= */
 function openSheet(title, html, mount) {
@@ -1544,6 +1622,12 @@ function planSheet(plan) {
     };
     if (plan) $('#del').onclick = () => { if (confirm(`${plan.name} を削除する`)) { S.planned = S.planned.filter(x => x !== plan); commit(); } };
   });
+}
+
+// 分割の買った日が、その買い物がもう入っている入力より後になっているときの知らせ
+function instIssueText(c, q) {
+  const it = (c.installs || []).find(x => x.id === q.id);
+  return `${esc(c.name)}：分割「${esc(it.name || '分割払い')}」は${fmtD(q.date)}に入れた利用可能額にもう入っているようだ（買った日が${fmtD(q.from)}のままだと、${fmtD(q.date)}〜${fmtD(q.to)}の利用が${yen(q.usage)}になる）。<button class="btn small" data-act="instFix" data-id="${q.id}">買った日を${fmtD(q.date)}にする</button>`;
 }
 
 function installSheet(it, owner) {
@@ -1977,6 +2061,15 @@ document.addEventListener('click', e => {
     case 'sumNext': sumOffset++; render(true); break;
     case 'editPlan': planSheet(S.planned.find(p => p.id === id)); break;
     case 'addInst': installSheet(null, null); break;
+    case 'checkUpdate': checkUpdate(); break;
+    case 'instFix': {
+      e.stopPropagation();
+      const q = (compute(S, today()).instIssues || []).find(q => q.id === id); if (!q) break;
+      const c = S.cards.find(c => c.id === q.cardId); const it = c && c.installs.find(x => x.id === id); if (!it) break;
+      const first = installPlan(c, it).rows[0].pay;
+      if (confirm(`分割「${it.name || '分割払い'}」の買った日を${fmtD(it.date)}から${fmtD(q.date)}にする。1回目の引落し（${fmtD(first)}）は変わらない。`)) { it.date = q.date; it.delay = q.delay; delete it.notIn; commit(); }
+      break;
+    }
     case 'editInst': { const c = S.cards.find(c => (c.installs || []).some(x => x.id === id)); if (c) installSheet(c.installs.find(x => x.id === id), c); break; }
     case 'addCard': cardSheet(null); break;
     case 'editCard': cardSheet(S.cards.find(c => c.id === id)); break;
