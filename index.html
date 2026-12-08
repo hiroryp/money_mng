@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
-<meta name="app-version" content="2026-12-08.a89d6a">
+<meta name="app-version" content="2026-12-08.5f651f">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -1190,8 +1190,82 @@ function renderHome(C) {
     <p class="hint" style="margin-top:-4px">「残」はその行のあとの口座残高。同じ日は出金を先に引く。</p>
     ${upcoming ? `<ul class="events">${upcoming}</ul>` : `<p class="hint">期間内に予定された入出金はない。設定タブで収入・家賃などを登録する。</p>`}
     ${!showAllEv && F.upcoming.length > lim ? `<button class="btn block" data-act="moreEv" style="margin-top:10px">残りの${F.upcoming.length - lim}件も出す</button>` : ''}
-    ${appliedHtml}`;
+    ${appliedHtml}
+    ${historyBlock(C)}`;
+  document.querySelectorAll('details.hist-iv').forEach(d => {
+    if (openHist.has(d.dataset.key)) d.open = true;
+    d.addEventListener('toggle', () => { if (d.open) openHist.add(d.dataset.key); else openHist.delete(d.dataset.key); });
+  });
   drawChart(F);
+}
+
+/* ---------- 過去の口座の記録 ----------
+   口座残高を入れた日と日のあいだに、アプリが見込んだ口座の入出金（balanceAt と同じ数え方）。
+   「ずれ」＝ あとで入れた残高 −（前に入れた残高 ＋ そのあいだの入出金）。登録していない入出金や、額の違いがあると出る */
+let showAllHist = false; const openHist = new Set();
+const fmtS = s => { const d = parse(s); return `${d.getMonth() + 1}/${d.getDate()}(${WD[d.getDay()]})`; };
+function bankIntervals(C) {
+  const log = (S.bankLog || []).filter(b => b && isISO(b.date)).slice()
+    .sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : (a.at || '') < (b.at || '') ? -1 : 1);
+  const out = [];
+  for (let i = 1; i < log.length; i++) {
+    const A = log[i - 1], B = log[i];
+    const evs = bankEvents(S, C, A.date, B.date).filter(e => {
+      const pc = e.kind === 'plan' || e.kind === 'charge';
+      if (e.date === A.date && !(pc && afterAnchor(e, A))) return false;   // 前の残高にもう入っている
+      if (e.date === B.date && pc && afterAnchor(e, B)) return false;       // あとの残高を入れたあとに記録したもの
+      return true;
+    });
+    let run = Number(A.amount);
+    for (const e of evs) {
+      run += e.amount; e.run = run;
+      if (e.kind === 'card') e.bill = cardBillOf(C, e);
+    }
+    out.push({ A, B, evs, expected: run, diff: Number(B.amount) - run, key: `${A.date}|${A.at || ''}|${B.date}|${B.at || ''}` });
+  }
+  return out;
+}
+// カードの引落しの行が、どのカードのどの締めの分か
+function cardBillOf(C, e) {
+  for (const c of S.cards) {
+    if (e.label !== c.name + ' 引落') continue;
+    const d = parse(e.date);
+    for (let k = -3; k <= 0; k++) {
+      const cl = closingIn(c, d.getFullYear(), d.getMonth() + k);
+      if (paymentFor(c, cl) === e.date) { const b = C.bills[c.id][cl]; return { card: c, c: cl, kind: b ? b.kind : 'none', inst: instAt(c, cl) }; }
+    }
+  }
+  return null;
+}
+function historyBlock(C) {
+  const iv = bankIntervals(C).reverse();
+  if (!iv.length) return '';
+  const lim = showAllHist ? iv.length : 6;
+  const row = e => {
+    const b = e.bill; const cls = e.amount > 0 ? 'in' : e.kind === 'card' ? 'cardc' : 'out';
+    const tag = b ? (b.kind === 'confirmed' ? '<span class="tag on">確定</span>' : `<span class="tag">${b.kind === 'none' ? '分割のみ' : kindWord(b.kind)}</span>`) : '';
+    return `<li><span class="d">${fmtD(e.date)}</span>
+      <span class="n">${esc(e.label)}${tag}${b ? `<span class="sub">${fmtD(b.c)}締め${b.inst ? `（うち分割 ${yen(b.inst)}）` : ''} <button class="btn small ghost" data-act="bill" data-id="${b.card.id}" data-c="${b.c}">直す</button></span>` : ''}</span>
+      <span class="a ${cls}">${syen(e.amount)}<span class="after">残 ${yen(e.run)}</span></span></li>`;
+  };
+  return `<h3>過去の口座の記録</h3>
+    <p class="hint" style="margin-top:-4px">口座残高を入れた日と日のあいだに、アプリが見込んだ口座の入出金。通帳・銀行アプリと見比べて、違う引落しは「直す」で確定額を入れる。「ずれ」は、入れた残高と計算の差（登録していない入出金や、額の違い）。</p>
+    ${iv.slice(0, lim).map(x => {
+      const z = Math.abs(x.diff) < 1;
+      return `<details class="month hist-iv" data-key="${esc(x.key)}"><summary>
+        <span><span class="mn">${fmtS(x.A.date)} → ${fmtS(x.B.date)}</span><span class="ms">入出金${x.evs.length}件</span></span>
+        <span class="mv ${z ? 'pos' : 'warn-t'}">${z ? 'ずれなし' : `ずれ ${syen(x.diff)}`}</span></summary>
+        <div class="kv">
+          <span class="k">${fmtD(x.A.date)}に入れた残高</span><span class="v">${yen(x.A.amount)}</span>
+          <span class="k">そのあいだの入出金</span><span class="v">${syen(x.expected - x.A.amount)}</span>
+          <span class="k">計算上の ${fmtD(x.B.date)} の残高</span><span class="v">${yen(x.expected)}</span>
+          <span class="k">${fmtD(x.B.date)}に入れた残高</span><span class="v">${yen(x.B.amount)}</span>
+          <span class="k"><strong>ずれ</strong>${z ? '' : `<span class="kd">${x.diff < 0 ? '登録していない出金か、引落しが見込みより多い' : '登録していない入金か、引落しが見込みより少ない'}</span>`}</span><span class="v ${z ? '' : 'warn-t'}"><strong>${syen(x.diff)}</strong></span>
+        </div>
+        ${x.evs.length ? `<ul class="events">${x.evs.map(row).join('')}</ul>` : '<p class="hint">このあいだに見込んだ入出金はない。</p>'}
+      </details>`;
+    }).join('')}
+    ${!showAllHist && iv.length > lim ? `<button class="btn block" data-act="moreHist" style="margin-top:10px">もっと前（${iv.length - lim}件）も出す</button>` : ''}`;
 }
 
 function drawChart(F) {
@@ -1539,6 +1613,7 @@ function renderSettings() {
     ・カードの引落日が土日・祝日・年末年始（12月31日〜1月3日）なら次の平日として計算する。祝日は祝日法の規則から計算していて、春分・秋分の日は計算式による推定。<br>
     ・カードは「入力した時点の限度額−利用可能額」を未引落の利用総額とみなす。締め日をまたいだ入力では、上と同じ割り振りで締め分を推定する。確定額や自分の推定を入れた締めは、その額を優先する。<br>
     ・同じ日に入金と出金がある場合、先に出金を引いた残高で警告を判定する。一覧の「残」も同じ順（出金が先）で出す。<br>
+    ・過去の口座の記録は、口座残高を入れた日と日のあいだに、登録した収入・固定費・口座払いの出費・PayPayチャージと、カードの引落し（確定額・推定に分割を足した額）があったとみなして出す。前の残高にこれを足した額と、あとで入れた残高との差を「ずれ」として出す。<br>
     ・分割払いは、買った月に支払総額（元金＋手数料）を「使った」（予算外にしたものは予算外の出費）に入れ、毎月の支払いを1回目から順にそのカードの引落しに足す。手数料は、楽天（利用時の指定・あとから分割）・三菱UFJ（2026年11月以降の利用）・セゾンのうち、その回数でいちばん高い100円あたりの手数料で計算する。カードの利用可能額からは分割の元金の残りを除いて計算し、確定額・推定は分割を含む明細の額として入れる。<br>
     ・PayPayは、チャージした額をその日に使ったとみなす。予算内のチャージは予算の「使った」に入れ、予算外にしたチャージは予算外の出費に入れる。口座からはチャージした日に引く。<br>
     ・まとめの週は月曜〜日曜。今週・今月は、前の週・月の同じ曜日・日付までと比べる。カードの利用は入力のあいだを割り振った推定を含む。過去の口座残高は、入れた残高と登録した入出金から計算した推定。</p></details>
@@ -2262,6 +2337,7 @@ document.addEventListener('click', e => {
     case 'addOnce': flowSheet(null, t.dataset.kind, 'once'); break;
     case 'safeLine': safeLineSheet(); break;
     case 'moreEv': showAllEv = true; render(true); break;
+    case 'moreHist': showAllHist = true; render(true); break;
     case 'jump': jumpTo(t.dataset.date); break;
     case 'gotoCard': gotoCard(id); break;
     case 'gotoSettings': tab = 'settings'; render(); break;
