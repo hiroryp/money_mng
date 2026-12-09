@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
-<meta name="app-version" content="2026-12-08.5f651f">
+<meta name="app-version" content="2026-12-09.48a8f0">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -244,6 +244,11 @@
   .menu button { font: inherit; text-align: left; background: var(--surface-2); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; cursor: pointer; }
   .menu button b { display: block; font-size: 15px; }
   .menu button span { display: block; font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+  .who { display: inline-block; font-size: 10.5px; padding: 0 5px; border-radius: 4px; margin-right: 6px; vertical-align: 1px; font-weight: 700; }
+  .who.me { background: rgba(120,169,222,.18); color: var(--income); }
+  .who.app { background: rgba(139,147,158,.18); color: var(--muted); }
+  .events li.anchor .n { font-weight: 700; }
+  .events li.anchor { background: rgba(255,255,255,.02); }
 </style>
 </head>
 <body>
@@ -1176,9 +1181,6 @@ function renderHome(C) {
   };
   const lim = showAllEv ? F.upcoming.length : 20;
   const upcoming = F.upcoming.slice(0, lim).map(evRow).join('');
-  prevDate = null;
-  const appliedHtml = F.applied.length ? `<details class="applied"><summary>口座残高を入れてから今日までに反映した入出金（${F.applied.length}件）</summary>
-      <ul class="events">${F.applied.map(evRow).join('')}</ul></details>` : '';
   v.innerHTML = top + heroBlock(C) + todoBlock(C) + budgetBlock(C) + `
     <section class="chart-box">
       <div class="readout" id="readout"></div>
@@ -1190,7 +1192,6 @@ function renderHome(C) {
     <p class="hint" style="margin-top:-4px">「残」はその行のあとの口座残高。同じ日は出金を先に引く。</p>
     ${upcoming ? `<ul class="events">${upcoming}</ul>` : `<p class="hint">期間内に予定された入出金はない。設定タブで収入・家賃などを登録する。</p>`}
     ${!showAllEv && F.upcoming.length > lim ? `<button class="btn block" data-act="moreEv" style="margin-top:10px">残りの${F.upcoming.length - lim}件も出す</button>` : ''}
-    ${appliedHtml}
     ${historyBlock(C)}`;
   document.querySelectorAll('details.hist-iv').forEach(d => {
     if (openHist.has(d.dataset.key)) d.open = true;
@@ -1200,28 +1201,36 @@ function renderHome(C) {
 }
 
 /* ---------- 過去の口座の記録 ----------
-   口座残高を入れた日と日のあいだに、アプリが見込んだ口座の入出金（balanceAt と同じ数え方）。
-   「ずれ」＝ あとで入れた残高 −（前に入れた残高 ＋ そのあいだの入出金）。登録していない入出金や、額の違いがあると出る */
+   口座残高を入れた日と日のあいだに、口座で起きたとみなした入出金（balanceAt と同じ数え方）。
+   各行に「自分で入れたもの」か「アプリが見込んだもの」かを付ける。
+   「ずれ」＝ あとで入れた残高 −（前に入れた残高 ＋ そのあいだの入出金）。登録していない入出金や、額の違いがあると出る。
+   いちばん新しい残高から今日までは、まだ残高を入れていない区間として出す */
 let showAllHist = false; const openHist = new Set();
 const fmtS = s => { const d = parse(s); return `${d.getMonth() + 1}/${d.getDate()}(${WD[d.getDay()]})`; };
 function bankIntervals(C) {
   const log = (S.bankLog || []).filter(b => b && isISO(b.date)).slice()
     .sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : (a.at || '') < (b.at || '') ? -1 : 1);
   const out = [];
-  for (let i = 1; i < log.length; i++) {
-    const A = log[i - 1], B = log[i];
-    const evs = bankEvents(S, C, A.date, B.date).filter(e => {
+  const T = C.T;
+  const pairs = [];
+  for (let i = 1; i < log.length; i++) pairs.push([log[i - 1], log[i]]);
+  if (S.bank && C.forecast && T > S.bank.date) pairs.push([S.bank, null]);   // 今日まで：見通しと同じ残高から数える
+  for (const [A, B] of pairs) {
+    const to = B ? B.date : T;
+    const evs = bankEvents(S, C, A.date, to).filter(e => {
       const pc = e.kind === 'plan' || e.kind === 'charge';
       if (e.date === A.date && !(pc && afterAnchor(e, A))) return false;   // 前の残高にもう入っている
-      if (e.date === B.date && pc && afterAnchor(e, B)) return false;       // あとの残高を入れたあとに記録したもの
+      if (B && e.date === B.date && pc && afterAnchor(e, B)) return false;  // あとの残高を入れたあとに記録したもの
       return true;
     });
     let run = Number(A.amount);
     for (const e of evs) {
       run += e.amount; e.run = run;
-      if (e.kind === 'card') e.bill = cardBillOf(C, e);
+      // 残高を最後に入れた日より後のカードの引落しは、見通しの計算（予算から見込んだ分も含む）の額
+      const fi = !B && e.kind === 'card' && e.date > A.date ? C.forecast.ev.find(f => f.kind === 'card' && f.date === e.date && f.label === e.label) : null;
+      e.src = sourceOf(C, e, fi && fi.info);
     }
-    out.push({ A, B, evs, expected: run, diff: Number(B.amount) - run, key: `${A.date}|${A.at || ''}|${B.date}|${B.at || ''}` });
+    out.push({ A, B, to, evs, expected: run, diff: B ? Number(B.amount) - run : null, key: `${A.date}|${A.at || ''}|${to}|${B ? B.at || '' : 'now'}` });
   }
   return out;
 }
@@ -1237,32 +1246,69 @@ function cardBillOf(C, e) {
   }
   return null;
 }
+// その行の額を、自分で入れたのか、アプリが見込んだのか。直すためのボタンも返す
+function sourceOf(C, e, info) {
+  if (e.kind === 'card') {
+    const b = cardBillOf(C, e); if (!b) return { me: false, what: 'カードの引落し（見込み）' };
+    if (info) {   // 見通しの計算から来た額
+      const me = info.kind === 'confirmed' || info.kind === 'estimate';
+      return { me, what: `${fmtD(b.c)}締め・${me ? (info.kind === 'confirmed' ? '確定額を入力' : '自分の推定を入力') : '見込み'}（${breakText(info)}）`,
+        btn: `<button class="btn small ghost" data-act="bill" data-id="${b.card.id}" data-c="${b.c}">直す</button>`, bill: b, info };
+    }
+    const what = { confirmed: '確定額を入力', estimate: '自分の推定を入力', auto: '利用可能額の変化から推定', none: b.inst ? '分割の支払い' : '見込み' }[b.kind] || '';
+    return { me: b.kind === 'confirmed' || b.kind === 'estimate', what: `${fmtD(b.c)}締め・${what}${b.inst && b.kind !== 'none' ? `（うち分割 ${yen(b.inst)}）` : ''}`,
+      btn: `<button class="btn small ghost" data-act="bill" data-id="${b.card.id}" data-c="${b.c}">直す</button>`, bill: b };
+  }
+  if (e.kind === 'plan') {
+    const p = S.planned.find(x => x.name === e.label && x.date === e.date && Math.abs(Number(x.amount) + e.amount) < 0.5);
+    return { me: true, what: '口座・現金で払った出費として記録', btn: p ? `<button class="btn small ghost" data-act="editPlan" data-id="${p.id}">直す</button>` : '' };
+  }
+  if (e.kind === 'charge') {
+    const c = S.charges.find(x => x.date === e.date && Math.abs(Number(x.amount) + e.amount) < 0.5);
+    return { me: true, what: 'PayPayチャージとして記録', btn: c ? `<button class="btn small ghost" data-act="editCharge" data-id="${c.id}">直す</button>` : '' };
+  }
+  const f = S.flows.find(x => x.name === e.label && (x.kind === 'in') === (e.kind === 'in'));
+  if (!f) return { me: false, what: '' };
+  const btn = `<button class="btn small ghost" data-act="${f.freq === 'variable' ? 'override' : 'editFlow'}" data-id="${f.id}">直す</button>`;
+  if (f.freq === 'once') return { me: true, what: '1回きりとして登録', btn };
+  const ov = f.freq === 'variable' && f.overrides && Object.entries(f.overrides).some(([mk, v]) => flowOccurrences({ ...f, overrides: { [mk]: v } }, e.date, e.date).some(o => !o.est));
+  if (ov) return { me: true, what: 'その月の実額を入力', btn };
+  return { me: false, what: f.freq === 'variable' ? '毎月変動の見込み額どおりとみなした' : '毎月の登録どおりあったとみなした', btn };
+}
 function historyBlock(C) {
   const iv = bankIntervals(C).reverse();
   if (!iv.length) return '';
   const lim = showAllHist ? iv.length : 6;
+  const who = me => `<span class="who ${me ? 'me' : 'app'}">${me ? '自分' : 'アプリ'}</span>`;
   const row = e => {
-    const b = e.bill; const cls = e.amount > 0 ? 'in' : e.kind === 'card' ? 'cardc' : 'out';
-    const tag = b ? (b.kind === 'confirmed' ? '<span class="tag on">確定</span>' : `<span class="tag">${b.kind === 'none' ? '分割のみ' : kindWord(b.kind)}</span>`) : '';
+    const cls = e.amount > 0 ? 'in' : e.kind === 'card' ? 'cardc' : 'out';
     return `<li><span class="d">${fmtD(e.date)}</span>
-      <span class="n">${esc(e.label)}${tag}${b ? `<span class="sub">${fmtD(b.c)}締め${b.inst ? `（うち分割 ${yen(b.inst)}）` : ''} <button class="btn small ghost" data-act="bill" data-id="${b.card.id}" data-c="${b.c}">直す</button></span>` : ''}</span>
+      <span class="n">${who(e.src.me)}${esc(e.label)}<span class="sub">${e.src.what} ${e.src.btn || ''}</span></span>
       <span class="a ${cls}">${syen(e.amount)}<span class="after">残 ${yen(e.run)}</span></span></li>`;
   };
+  const anchorRow = (x, end) => {
+    const b = end ? x.B : x.A; const z = end && Math.abs(x.diff) < 1;
+    return `<li class="anchor"><span class="d">${fmtD(b.date)}</span>
+      <span class="n">${who(true)}口座残高を入力<span class="sub">${end ? (z ? '計算どおり' : `計算上は ${yen(x.expected)}。ずれ ${syen(x.diff)}`) : 'ここから数える'}</span></span>
+      <span class="a">${yen(b.amount)}</span></li>`;
+  };
   return `<h3>過去の口座の記録</h3>
-    <p class="hint" style="margin-top:-4px">口座残高を入れた日と日のあいだに、アプリが見込んだ口座の入出金。通帳・銀行アプリと見比べて、違う引落しは「直す」で確定額を入れる。「ずれ」は、入れた残高と計算の差（登録していない入出金や、額の違い）。</p>
+    <p class="hint" style="margin-top:-4px">口座残高を入れた日ごとに区切って、そのあいだに口座で起きたとみなした入出金を出す。<span class="who me">自分</span>は自分で入れた額、<span class="who app">アプリ</span>はアプリが登録や計算から見込んだ額。通帳・銀行アプリと見比べて、違う行は「直す」。「ずれ」は、入れた残高と計算の差（登録していない入出金や、額の違い）。</p>
     ${iv.slice(0, lim).map(x => {
-      const z = Math.abs(x.diff) < 1;
+      const open = !x.B; const z = !open && Math.abs(x.diff) < 1;
+      const nMe = x.evs.filter(e => e.src.me).length;
       return `<details class="month hist-iv" data-key="${esc(x.key)}"><summary>
-        <span><span class="mn">${fmtS(x.A.date)} → ${fmtS(x.B.date)}</span><span class="ms">入出金${x.evs.length}件</span></span>
-        <span class="mv ${z ? 'pos' : 'warn-t'}">${z ? 'ずれなし' : `ずれ ${syen(x.diff)}`}</span></summary>
+        <span><span class="mn">${fmtS(x.A.date)} → ${open ? '今日' : fmtS(x.B.date)}</span><span class="ms">入出金${x.evs.length}件（自分${nMe}・アプリ${x.evs.length - nMe}）</span></span>
+        <span class="mv ${open ? '' : z ? 'pos' : 'warn-t'}">${open ? `<span class="ms">今日の見込み</span>${yen(x.expected)}` : z ? 'ずれなし' : `ずれ ${syen(x.diff)}`}</span></summary>
         <div class="kv">
           <span class="k">${fmtD(x.A.date)}に入れた残高</span><span class="v">${yen(x.A.amount)}</span>
           <span class="k">そのあいだの入出金</span><span class="v">${syen(x.expected - x.A.amount)}</span>
-          <span class="k">計算上の ${fmtD(x.B.date)} の残高</span><span class="v">${yen(x.expected)}</span>
-          <span class="k">${fmtD(x.B.date)}に入れた残高</span><span class="v">${yen(x.B.amount)}</span>
-          <span class="k"><strong>ずれ</strong>${z ? '' : `<span class="kd">${x.diff < 0 ? '登録していない出金か、引落しが見込みより多い' : '登録していない入金か、引落しが見込みより少ない'}</span>`}</span><span class="v ${z ? '' : 'warn-t'}"><strong>${syen(x.diff)}</strong></span>
+          <span class="k">${open ? '今日の見込み' : `計算上の ${fmtD(x.B.date)} の残高`}</span><span class="v">${yen(x.expected)}</span>
+          ${open ? '' : `<span class="k">${fmtD(x.B.date)}に入れた残高</span><span class="v">${yen(x.B.amount)}</span>
+          <span class="k"><strong>ずれ</strong>${z ? '' : `<span class="kd">${x.diff < 0 ? '登録していない出金か、引落しが見込みより多い' : '登録していない入金か、引落しが見込みより少ない'}</span>`}</span><span class="v ${z ? '' : 'warn-t'}"><strong>${syen(x.diff)}</strong></span>`}
         </div>
-        ${x.evs.length ? `<ul class="events">${x.evs.map(row).join('')}</ul>` : '<p class="hint">このあいだに見込んだ入出金はない。</p>'}
+        ${open ? '<p class="hint">まだ口座残高を入れていないので、ずれは出ない。残高を入れると区切られる。</p>' : ''}
+        <ul class="events">${anchorRow(x, false)}${x.evs.map(row).join('')}${open ? '' : anchorRow(x, true)}</ul>
       </details>`;
     }).join('')}
     ${!showAllHist && iv.length > lim ? `<button class="btn block" data-act="moreHist" style="margin-top:10px">もっと前（${iv.length - lim}件）も出す</button>` : ''}`;
