@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
-<meta name="app-version" content="2026-12-09.48a8f0">
+<meta name="app-version" content="2026-12-10.de9f8c">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -249,6 +249,9 @@
   .who.app { background: rgba(139,147,158,.18); color: var(--muted); }
   .events li.anchor .n { font-weight: 700; }
   .events li.anchor { background: rgba(255,255,255,.02); }
+  .who.gap { background: rgba(232,176,74,.18); color: var(--warn); }
+  .events li.gap .n { color: var(--warn); }
+  .events .a { white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -1193,10 +1196,6 @@ function renderHome(C) {
     ${upcoming ? `<ul class="events">${upcoming}</ul>` : `<p class="hint">期間内に予定された入出金はない。設定タブで収入・家賃などを登録する。</p>`}
     ${!showAllEv && F.upcoming.length > lim ? `<button class="btn block" data-act="moreEv" style="margin-top:10px">残りの${F.upcoming.length - lim}件も出す</button>` : ''}
     ${historyBlock(C)}`;
-  document.querySelectorAll('details.hist-iv').forEach(d => {
-    if (openHist.has(d.dataset.key)) d.open = true;
-    d.addEventListener('toggle', () => { if (d.open) openHist.add(d.dataset.key); else openHist.delete(d.dataset.key); });
-  });
   drawChart(F);
 }
 
@@ -1205,7 +1204,7 @@ function renderHome(C) {
    各行に「自分で入れたもの」か「アプリが見込んだもの」かを付ける。
    「ずれ」＝ あとで入れた残高 −（前に入れた残高 ＋ そのあいだの入出金）。登録していない入出金や、額の違いがあると出る。
    いちばん新しい残高から今日までは、まだ残高を入れていない区間として出す */
-let showAllHist = false; const openHist = new Set();
+let showAllHist = false;
 const fmtS = s => { const d = parse(s); return `${d.getMonth() + 1}/${d.getDate()}(${WD[d.getDay()]})`; };
 function bankIntervals(C) {
   const log = (S.bankLog || []).filter(b => b && isISO(b.date)).slice()
@@ -1275,43 +1274,48 @@ function sourceOf(C, e, info) {
   if (ov) return { me: true, what: 'その月の実額を入力', btn };
   return { me: false, what: f.freq === 'variable' ? '毎月変動の見込み額どおりとみなした' : '毎月の登録どおりあったとみなした', btn };
 }
+// 区間を1本の一覧にする（古い順）。残高を入れた行と、ずれの行もはさむ
+function historyRows(C) {
+  const iv = bankIntervals(C); const rows = [];
+  iv.forEach((x, i) => {
+    const last = rows[rows.length - 1];
+    // 最初の区間、または今日までの区間が前の行とつながらないとき（同じ日に残高を2回入れたなど）は、数え始める残高の行を置く
+    if (i === 0 || (!x.B && (!last || Math.abs(last.run - Number(x.A.amount)) >= 0.5 || last.date !== x.A.date)))
+      rows.push({ kind: 'anchor', date: x.A.date, run: Number(x.A.amount), b: x.A, first: true });
+    rows.push(...x.evs);
+    if (x.B) {
+      if (Math.abs(x.diff) >= 1) rows.push({ kind: 'gap', date: x.B.date, amount: x.diff, run: Number(x.B.amount), expected: x.expected });
+      rows.push({ kind: 'anchor', date: x.B.date, run: Number(x.B.amount), b: x.B, expected: x.expected, diff: x.diff });
+    }
+  });
+  return rows;
+}
 function historyBlock(C) {
-  const iv = bankIntervals(C).reverse();
-  if (!iv.length) return '';
-  const lim = showAllHist ? iv.length : 6;
+  const all = historyRows(C).reverse();   // 新しい順
+  if (all.length < 2) return '';
+  const lim = showAllHist ? all.length : 30;
   const who = me => `<span class="who ${me ? 'me' : 'app'}">${me ? '自分' : 'アプリ'}</span>`;
+  let prev = null;
   const row = e => {
+    const first = e.date !== prev; prev = e.date;
+    const d = `<span class="d">${first ? fmtD(e.date) : ''}</span>`;
+    if (e.kind === 'anchor') {
+      const z = e.diff == null || Math.abs(e.diff) < 1;
+      return `<li class="anchor ${first ? '' : 'same'}">${d}<span class="n">${who(true)}口座残高を入力<span class="sub">${e.first ? 'ここから数える' : z ? '計算どおり' : `計算上は ${yen(e.expected)}`}</span></span>
+        <span class="a">${yen(e.run)}</span></li>`;
+    }
+    if (e.kind === 'gap') {
+      return `<li class="gap ${first ? '' : 'same'}">${d}<span class="n"><span class="who gap">ずれ</span>登録していない入出金<span class="sub">${e.amount < 0 ? '登録していない出金か、引落しが見込みより多い' : '登録していない入金か、引落しが見込みより少ない'}</span></span>
+        <span class="a warn-t">${syen(e.amount)}<span class="after">残 ${yen(e.run)}</span></span></li>`;
+    }
     const cls = e.amount > 0 ? 'in' : e.kind === 'card' ? 'cardc' : 'out';
-    return `<li><span class="d">${fmtD(e.date)}</span>
-      <span class="n">${who(e.src.me)}${esc(e.label)}<span class="sub">${e.src.what} ${e.src.btn || ''}</span></span>
+    return `<li class="${first ? '' : 'same'}">${d}<span class="n">${who(e.src.me)}${esc(e.label)}<span class="sub">${e.src.what} ${e.src.btn || ''}</span></span>
       <span class="a ${cls}">${syen(e.amount)}<span class="after">残 ${yen(e.run)}</span></span></li>`;
   };
-  const anchorRow = (x, end) => {
-    const b = end ? x.B : x.A; const z = end && Math.abs(x.diff) < 1;
-    return `<li class="anchor"><span class="d">${fmtD(b.date)}</span>
-      <span class="n">${who(true)}口座残高を入力<span class="sub">${end ? (z ? '計算どおり' : `計算上は ${yen(x.expected)}。ずれ ${syen(x.diff)}`) : 'ここから数える'}</span></span>
-      <span class="a">${yen(b.amount)}</span></li>`;
-  };
   return `<h3>過去の口座の記録</h3>
-    <p class="hint" style="margin-top:-4px">口座残高を入れた日ごとに区切って、そのあいだに口座で起きたとみなした入出金を出す。<span class="who me">自分</span>は自分で入れた額、<span class="who app">アプリ</span>はアプリが登録や計算から見込んだ額。通帳・銀行アプリと見比べて、違う行は「直す」。「ずれ」は、入れた残高と計算の差（登録していない入出金や、額の違い）。</p>
-    ${iv.slice(0, lim).map(x => {
-      const open = !x.B; const z = !open && Math.abs(x.diff) < 1;
-      const nMe = x.evs.filter(e => e.src.me).length;
-      return `<details class="month hist-iv" data-key="${esc(x.key)}"><summary>
-        <span><span class="mn">${fmtS(x.A.date)} → ${open ? '今日' : fmtS(x.B.date)}</span><span class="ms">入出金${x.evs.length}件（自分${nMe}・アプリ${x.evs.length - nMe}）</span></span>
-        <span class="mv ${open ? '' : z ? 'pos' : 'warn-t'}">${open ? `<span class="ms">今日の見込み</span>${yen(x.expected)}` : z ? 'ずれなし' : `ずれ ${syen(x.diff)}`}</span></summary>
-        <div class="kv">
-          <span class="k">${fmtD(x.A.date)}に入れた残高</span><span class="v">${yen(x.A.amount)}</span>
-          <span class="k">そのあいだの入出金</span><span class="v">${syen(x.expected - x.A.amount)}</span>
-          <span class="k">${open ? '今日の見込み' : `計算上の ${fmtD(x.B.date)} の残高`}</span><span class="v">${yen(x.expected)}</span>
-          ${open ? '' : `<span class="k">${fmtD(x.B.date)}に入れた残高</span><span class="v">${yen(x.B.amount)}</span>
-          <span class="k"><strong>ずれ</strong>${z ? '' : `<span class="kd">${x.diff < 0 ? '登録していない出金か、引落しが見込みより多い' : '登録していない入金か、引落しが見込みより少ない'}</span>`}</span><span class="v ${z ? '' : 'warn-t'}"><strong>${syen(x.diff)}</strong></span>`}
-        </div>
-        ${open ? '<p class="hint">まだ口座残高を入れていないので、ずれは出ない。残高を入れると区切られる。</p>' : ''}
-        <ul class="events">${anchorRow(x, false)}${x.evs.map(row).join('')}${open ? '' : anchorRow(x, true)}</ul>
-      </details>`;
-    }).join('')}
-    ${!showAllHist && iv.length > lim ? `<button class="btn block" data-act="moreHist" style="margin-top:10px">もっと前（${iv.length - lim}件）も出す</button>` : ''}`;
+    <p class="hint" style="margin-top:-4px">今日までに口座で起きたとみなした入出金（新しい順）。<span class="who me">自分</span>は自分で入れた額、<span class="who app">アプリ</span>はアプリが登録や計算から見込んだ額。通帳・銀行アプリと見比べて、違う行は「直す」。<span class="who gap">ずれ</span>は、入れた口座残高と計算の差。</p>
+    <ul class="events bankhist">${all.slice(0, lim).map(row).join('')}</ul>
+    ${!showAllHist && all.length > lim ? `<button class="btn block" data-act="moreHist" style="margin-top:10px">もっと前（${all.length - lim}件）も出す</button>` : ''}`;
 }
 
 function drawChart(F) {
